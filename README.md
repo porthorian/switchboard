@@ -1,14 +1,41 @@
 # Switchboard
 
-Rust-first browser orchestration scaffold for a CEF-based macOS browser.
+Switchboard is a keyboard-driven macOS browser built with Rust and Chromium Embedded Framework (CEF). Organize pages in workspaces, open two side by side, and find a page without loading every site in your session.
+
+## Using Switchboard
+
+Press **Space** or **⌘T** to open Lazy Search. Type a page name, address, or search term. Use ↑ and ↓ to choose a result. Return opens it, ⇧Return opens it beside the main page, and ⌥Return replaces the main page. An open page in a different profile switches you to that profile. A web search goes to the selected engine only when you choose it.
+
+| Default shortcut | Action |
+| --- | --- |
+| ⌘K · ? | Search commands · Show the shortcut guide |
+| ⌘L · ⌘F · L | Edit the address · Find on the page · Copy the link |
+| [ · ] · ⌘R | Back · Forward · Reload |
+| J · K | Next page · Previous page |
+| D or ⌘W · Z | Mark done · Reopen the last completed page |
+| H · E · M | Snooze · Rename · Move to a workspace |
+| W · N | Create a workspace · Switch to the next workspace |
+| ⇧Space · ⇧X · ⇧W | Open a side page · Swap sides · Close the split |
+| ⇧D · ⇧H | Mark the side page done · Snooze the side page |
+| ⌘S · ⇧⌘S | Toggle the sidebar · Toggle the tools panel |
+| F · I · Esc | Focus mode · Insert mode · Return to browsing |
+| ⌘Y · ⌘, | History · Settings |
+
+Single-letter shortcuts leave website text fields alone. For a site with its own shortcuts, press **I** to pass keystrokes to the site, then Esc to return. Settings lets you change the search engine, homepage, default page, four shortcuts, and the number of background pages kept in memory.
+
+- Click the workspace heading to change its name, icon, or color. Drag workspace icons to reorder them.
+- Drag a page to another row’s edge to reorder it, to its center to nest it, or to a workspace icon to move its subtree. Right-click for pin, lock, mute, tag, and other page actions.
+- Shift-click a page to put it alongside the current page. Drag the divider to resize or double-click to center it. Click either address to edit it.
+- Command-click to select several pages. Shift-click extends an existing selection. **Clean Up** marks unlocked, unpinned pages done. Find them again under **Done Pages**.
+- Use `history:`, `tag:`, `snoozed:`, `done:`, or `>` in Lazy Search to narrow the results. Use the profile icon at the bottom left to manage separate browsing data.
 
 ## Workspace layout
 
-- `crates/switchboard-core`: Canonical state, intents, reducer, snapshot/patch engine.
-- `crates/switchboard-app`: Minimal binary bootstrap entrypoint.
-- `crates/switchboard-cef-sys`: CEF FFI types and dynamic symbol loader (`dlopen`).
-- `docs/DESIGN_DOC.md`: Architecture and lifecycle contract.
-- `AGENTS.md`: Agent operating constraints.
+- `crates/switchboard-core` owns state, intents, reducer, and the snapshot and patch engine.
+- `crates/switchboard-app` contains the macOS host, browser UI, search, typed bridge, and SQLite persistence.
+- `crates/switchboard-cef-sys` contains the CEF bindings and dynamic library loader.
+- [Architecture and lifecycle](docs/DESIGN_DOC.md) explains storage, isolation and page restoration.
+- [macOS smoke tests](docs/MACOS_CEF_SMOKE.md) covers isolated sessions, the 200-page fixture and local performance measurements.
 
 ## Development build
 
@@ -20,7 +47,7 @@ open "target/dev-bundle/Switchboard Dev.app"
 
 The browser must run from the generated `.app`. Bare `cargo run` is intentionally rejected because it cannot provide the required CEF helper applications, framework resources, sandbox library, entitlements, or signing order. The bundle locates CEF and its dedicated helper automatically.
 
-The UI bridge uses versioned JSON envelopes, pushed snapshots/patches, strict command decoding, and no snapshot polling or prompt-based transport.
+The development build uses the regular profile by default. To try the browser with temporary data, follow the [isolated Smoke instructions](docs/MACOS_CEF_SMOKE.md). Opening a supported older database migrates it to schema v4. Make a backup before testing against data you need to use with an older build.
 
 Optional overrides:
 - `SWITCHBOARD_CEF_FRAMEWORK_DIR`
@@ -58,7 +85,9 @@ Note on macOS keychain prompts:
 
 ## Current product scope
 
-Switchboard supports Rust-authoritative profiles/workspaces, arbitrary-depth tab trees, completion/archive, snooze, Lazy Search, per-profile history, two-pane split state, focus mode, Browser/Insert modes, native Chromium history, and a two-visible-plus-eight-warm lifecycle budget. Password/extension controls are deliberately absent; see [the compatibility gate](docs/PASSWORD_EXTENSION_COMPATIBILITY.md).
+Rust selects up to two visible pages and keeps up to eight other Chromium views warm in the current profile. Inactive profiles have no live content views. A discarded page loads on selection after the UI has drawn its placeholder. The privileged UI loads bundled resources and receives versioned snapshots and patches.
+
+This is a development alpha. Cloud sync, AI features, automatic updates, and public distribution are outside the current scope. Password and extension controls remain disabled pending the [provider compatibility gate](docs/PASSWORD_EXTENSION_COMPATIBILITY.md).
 
 ## CEF bindings generation
 
