@@ -17,8 +17,8 @@ pub enum PagePlacement {
     After { target: TabId },
     Inside { target: TabId },
     Workspace { workspace_id: WorkspaceId },
-    Indent,
-    Outdent,
+    Indent {},
+    Outdent {},
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -220,6 +220,9 @@ pub enum Intent {
     SetSplitRatio {
         workspace_id: WorkspaceId,
         ratio: f64,
+    },
+    UpdateSettings {
+        changes: std::collections::BTreeMap<String, SettingValue>,
     },
     SettingSet {
         key: String,

@@ -126,11 +126,14 @@ pub enum UiCommand {
         url: String,
     },
     FindInPage {
+        tab_id: Option<TabId>,
         text: String,
         backwards: bool,
         find_next: bool,
     },
-    StopFinding,
+    StopFinding {
+        tab_id: Option<TabId>,
+    },
     SetPanels {
         left: bool,
         right: bool,
@@ -144,12 +147,6 @@ pub enum UiCommand {
     },
     SetFocusMode {
         active: bool,
-    },
-    SyncKeybindings {
-        close_tab: String,
-        command_palette: String,
-        focus_navigation: String,
-        toggle_devtools: String,
     },
     NewTab {
         workspace_id: u64,
@@ -176,9 +173,15 @@ pub enum UiCommand {
     NavigateActive {
         url: String,
     },
-    GoBack,
-    GoForward,
-    Reload,
+    GoBack {
+        tab_id: Option<TabId>,
+    },
+    GoForward {
+        tab_id: Option<TabId>,
+    },
+    Reload {
+        tab_id: Option<TabId>,
+    },
     NewWorkspace {
         name: String,
     },
@@ -198,7 +201,8 @@ pub enum UiCommand {
     CompleteTabs {
         tab_ids: Vec<TabId>,
     },
-    ReopenLast,
+    // Struct variants reject unexpected fields even on commands with no arguments.
+    ReopenLast {},
     RestoreAndActivate {
         tab_id: TabId,
     },
@@ -301,8 +305,11 @@ pub enum UiCommand {
     ClearProfileHistory {
         profile_id: u64,
     },
-    ClearAllHistory,
-    ToggleDevTools,
+    ClearAllHistory {},
+    ToggleDevTools {},
+    UpdateSettings {
+        changes: BTreeMap<String, SettingValue>,
+    },
     SettingSet {
         key: String,
         value: SettingValue,
@@ -354,33 +361,86 @@ pub fn decode_client_message(payload: &str) -> Result<ClientEnvelope, BridgeDeco
         UiCommand::RenameTab { title, .. } => {
             title.len() <= 1024 && !title.chars().any(char::is_control)
         }
-        UiCommand::SettingSet { key, value } => match (key.as_str(), value) {
-            ("homepage" | "new_tab_custom_url", SettingValue::Text(value)) => {
-                crate::search::allowed_content_url(value)
-            }
-            ("new_tab_behavior", SettingValue::Text(value)) => matches!(
-                value.as_str(),
-                "homepage" | "blank" | "custom" | "workspace_default"
-            ),
-            ("search_engine", SettingValue::Text(value)) => {
-                crate::search::ENGINES.iter().any(|(id, ..)| id == value)
-            }
-            (
-                "keybinding_close_tab"
-                | "keybinding_command_palette"
-                | "keybinding_focus_navigation"
-                | "keybinding_toggle_devtools",
-                SettingValue::Text(value),
-            ) => !value.is_empty() && value.len() <= 64 && value.is_ascii(),
-            ("warm_pool_budget", SettingValue::Int(budget)) => (0..=8).contains(budget),
-            _ => false,
-        },
+        UiCommand::SettingSet { key, value } => valid_setting(key, value),
+        UiCommand::UpdateSettings { changes } => {
+            !changes.is_empty() && changes.iter().all(|(key, value)| valid_setting(key, value))
+        }
         _ => true,
     };
     if !valid {
         return Err(BridgeDecodeError::InvalidArgument);
     }
     Ok(envelope)
+}
+
+fn valid_shortcut(value: &str) -> bool {
+    if value.len() > 64 {
+        return false;
+    }
+    let mut tokens = value.split('+');
+    let Some(key) = tokens.next_back() else {
+        return false;
+    };
+    if !(key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
+        && !matches!(
+            key,
+            "space"
+                | "enter"
+                | "tab"
+                | "backspace"
+                | "delete"
+                | "arrowup"
+                | "arrowdown"
+                | "arrowleft"
+                | "arrowright"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+        )
+    {
+        return false;
+    }
+    let mut modifiers = std::collections::BTreeSet::new();
+    for token in tokens {
+        let token = if token == "meta" { "mod" } else { token };
+        if !matches!(token, "mod" | "ctrl" | "alt" | "shift") || !modifiers.insert(token) {
+            return false;
+        }
+    }
+    let command = modifiers.contains("mod");
+    let shift = modifiers.contains("shift");
+    !((modifiers.len() == 1
+        && command
+        && matches!(
+            key,
+            "q" | "t" | "k" | "f" | "r" | "s" | "y" | "c" | "x" | "v" | "z" | "a"
+        ))
+        || (modifiers.len() == 2 && command && shift && matches!(key, "s" | "t" | "z")))
+}
+
+fn valid_setting(key: &str, value: &SettingValue) -> bool {
+    match (key, value) {
+        ("homepage" | "new_tab_custom_url", SettingValue::Text(value)) => {
+            crate::search::allowed_content_url(value)
+        }
+        ("new_tab_behavior", SettingValue::Text(value)) => matches!(
+            value.as_str(),
+            "homepage" | "blank" | "custom" | "workspace_default"
+        ),
+        ("search_engine", SettingValue::Text(value)) => {
+            crate::search::ENGINES.iter().any(|(id, ..)| id == value)
+        }
+        (
+            "keybinding_close_tab"
+            | "keybinding_command_palette"
+            | "keybinding_focus_navigation"
+            | "keybinding_toggle_devtools",
+            SettingValue::Text(value),
+        ) => valid_shortcut(value),
+        ("warm_pool_budget", SettingValue::Int(budget)) => (0..=8).contains(budget),
+        _ => false,
+    }
 }
 
 pub fn encode_server_message(envelope: &ServerEnvelope) -> Result<String, serde_json::Error> {
@@ -522,10 +582,11 @@ impl UiCommand {
             Self::ClearProfileHistory { profile_id } => Intent::ClearHistory {
                 scope: switchboard_core::ClearHistoryScope::Profile(ProfileId(profile_id)),
             },
-            Self::ClearAllHistory => Intent::ClearHistory {
+            Self::ClearAllHistory {} => Intent::ClearHistory {
                 scope: switchboard_core::ClearHistoryScope::All,
             },
             Self::SettingSet { key, value } => Intent::SettingSet { key, value },
+            Self::UpdateSettings { changes } => Intent::UpdateSettings { changes },
             Self::PlaceTab { tab_id, placement } => Intent::PlaceTab { tab_id, placement },
             Self::ReorderWorkspace {
                 workspace_id,
@@ -534,32 +595,31 @@ impl UiCommand {
                 workspace_id,
                 before,
             },
-            Self::ReopenLast => Intent::ReopenLast,
+            Self::ReopenLast {} => Intent::ReopenLast,
             Self::RestoreAndActivate { tab_id } => Intent::RestoreAndActivate { tab_id },
             Self::TagTab { tab_id, tag } => Intent::TagTab { tab_id, tag },
             Self::DiscardTab { tab_id } => Intent::DiscardTab { tab_id },
             Self::SetTabMuted { tab_id, muted } => Intent::SetTabMuted { tab_id, muted },
             Self::NavigateActive { .. }
             | Self::FindInPage { .. }
-            | Self::StopFinding
+            | Self::StopFinding { .. }
             | Self::SetPanels { .. }
             | Self::SubmitAddress { .. }
             | Self::NewSidePage { .. }
             | Self::SaveWorkspace { .. }
             | Self::CompleteTabs { .. }
             | Self::CleanWorkspace { .. }
-            | Self::GoBack
-            | Self::GoForward
-            | Self::Reload
+            | Self::GoBack { .. }
+            | Self::GoForward { .. }
+            | Self::Reload { .. }
             | Self::NewWorkspace { .. }
             | Self::NewProfile { .. }
             | Self::Search { .. }
             | Self::SetUiOverlay { .. }
             | Self::SetBrowserMode { .. }
             | Self::SetFocusMode { .. }
-            | Self::SyncKeybindings { .. }
             | Self::RequestResync { .. }
-            | Self::ToggleDevTools => {
+            | Self::ToggleDevTools {} => {
                 unreachable!("runtime-only UI command must be handled before intent conversion")
             }
         }
@@ -593,6 +653,25 @@ mod tests {
             decode_client_message(wrong),
             Err(BridgeDecodeError::UnsupportedVersion(9))
         );
+    }
+
+    #[test]
+    fn strict_commands_reject_extra_fields_invalid_settings_and_native_events() {
+        for command in [
+            r#"{"type":"go_back","payload":1}"#,
+            r#"{"type":"search","query":"work","extra":true}"#,
+            r#"{"type":"open_link_from_tab","source_tab_id":1,"generation":1,"url":"https://site.test","secondary":false}"#,
+            r#"{"type":"sync_keybindings","close_tab":"d","command_palette":"space","focus_navigation":"l","toggle_devtools":"i"}"#,
+            r#"{"type":"update_settings","changes":{"warm_pool_budget":9}}"#,
+            r#"{"type":"setting_set","key":"homepage","value":"app://ui"}"#,
+            r#"{"type":"update_settings","changes":{"search_engine":"brave","arbitrary_key":"x"}}"#,
+            r#"{"type":"update_settings","changes":{"keybinding_close_tab":"mod+q"}}"#,
+            r#"{"type":"setting_set","key":"keybinding_close_tab","value":"meta+mod+t"}"#,
+            r#"{"type":"place_tab","tab_id":1,"placement":{"kind":"indent","target":2}}"#,
+        ] {
+            let body = format!(r#"{{"protocol_version":1,"request_id":"x","command":{command}}}"#);
+            assert!(decode_client_message(&body).is_err(), "{command}");
+        }
     }
 
     #[test]

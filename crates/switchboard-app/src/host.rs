@@ -111,7 +111,7 @@ pub trait CefHost {
 
     fn publish_favicons(
         &mut self,
-        _icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>,
+        _icons: &std::sync::Arc<std::collections::BTreeMap<u64, switchboard_core::Favicon>>,
     ) {
     }
 
@@ -150,6 +150,8 @@ pub trait CefHost {
     ) -> Result<(), Self::Error>;
 
     fn set_focus_mode(&mut self, active: bool) -> Result<(), Self::Error>;
+
+    fn publish_shortcuts(&mut self, _state: &switchboard_core::BrowserState) {}
 
     fn set_panels(&mut self, _left: bool, _right: bool) -> Result<(), Self::Error> {
         Ok(())
@@ -1019,7 +1021,7 @@ fn fallback_shortcut_action(event: &cef_key_event_t_switchboard) -> Option<UiSho
 }
 
 #[cfg(target_os = "macos")]
-fn dispatch_ui_shortcut_action(action: UiShortcutAction) -> bool {
+fn dispatch_ui_shortcut_action(action: UiShortcutAction, tab_id: TabId) -> bool {
     let browser = ui_shell_browser();
     if browser.is_null() {
         return false;
@@ -1053,8 +1055,9 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction) -> bool {
             return false;
         };
         let script = format!(
-            "window.__switchboardHostShortcut && window.__switchboardHostShortcut(\"{}\");",
-            action.host_token()
+            "window.__switchboardHostShortcut && window.__switchboardHostShortcut(\"{}\", {});",
+            action.host_token(),
+            tab_id.0
         );
         with_stack_cef_string(&script, |code| {
             with_stack_cef_string("app://ui/host-shortcut", |script_url| {
@@ -1840,9 +1843,11 @@ fn favicon_asset_id(url: &str) -> Option<(ProfileId, u64)> {
 }
 
 #[cfg(target_os = "macos")]
-fn favicon_assets() -> &'static Mutex<std::collections::BTreeMap<u64, switchboard_core::Favicon>> {
-    static ASSETS: OnceLock<Mutex<std::collections::BTreeMap<u64, switchboard_core::Favicon>>> =
-        OnceLock::new();
+type FaviconAssets = std::sync::Arc<std::collections::BTreeMap<u64, switchboard_core::Favicon>>;
+
+#[cfg(target_os = "macos")]
+fn favicon_assets() -> &'static Mutex<FaviconAssets> {
+    static ASSETS: OnceLock<Mutex<FaviconAssets>> = OnceLock::new();
     ASSETS.get_or_init(Default::default)
 }
 
@@ -3097,17 +3102,6 @@ unsafe extern "C" fn switchboard_ui_on_address_change(
             UiCommand::SetBrowserMode { active } => {
                 WEBSITE_KEYBINDINGS_ACTIVE.with(|mode| mode.set(active));
             }
-            UiCommand::SyncKeybindings {
-                close_tab,
-                command_palette,
-                focus_navigation,
-                toggle_devtools,
-            } => set_browser_shortcut_bindings(
-                &close_tab,
-                &command_palette,
-                &focus_navigation,
-                &toggle_devtools,
-            ),
             // Browser creation is illegal while CEF is still inside this
             // display callback. Run all stateful bridge intents on the next
             // main-queue turn so the callback has fully unwound first.
@@ -3217,10 +3211,6 @@ unsafe extern "C" fn switchboard_browser_after_created(
                 creating.remove(&tab_id);
             }
         });
-        favicon_requests()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .remove(&(tab_id, (*handler).generation));
         if !remember_browser_for_tab(tab_id, (*handler).generation, browser)
             || (*handler).close_requested.load(Ordering::Acquire)
             || CEF_CLOSE_ALL_REQUESTED.load(Ordering::Acquire)
@@ -3290,6 +3280,10 @@ unsafe extern "C" fn switchboard_browser_before_close(
     }
 
     if let Some(tab_id) = (*handler).tab_id {
+        favicon_requests()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(tab_id, (*handler).generation));
         let is_current_browser = content_browser_matches(tab_id, (*handler).generation, browser);
         if active_content_tab() == Some(tab_id) && is_current_browser {
             set_active_content_browser(std::ptr::null_mut());
@@ -3866,7 +3860,7 @@ unsafe extern "C" fn switchboard_content_on_pre_key_event(
     let Some(action) = content_shortcut(&*event, WEBSITE_KEYBINDINGS_ACTIVE.with(Cell::get)) else {
         return 0;
     };
-    i32::from(dispatch_ui_shortcut_action(action))
+    i32::from(dispatch_ui_shortcut_action(action, tab_id))
 }
 
 #[cfg(target_os = "macos")]
@@ -5030,7 +5024,7 @@ impl CefHost for NativeMacHost {
 
     fn publish_favicons(
         &mut self,
-        icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>,
+        icons: &std::sync::Arc<std::collections::BTreeMap<u64, switchboard_core::Favicon>>,
     ) {
         *favicon_assets()
             .lock()
@@ -5354,6 +5348,19 @@ impl CefHost for NativeMacHost {
         self.focus_mode = active;
         NATIVE_FOCUS_MODE.with(|mode| mode.set(active));
         Ok(())
+    }
+
+    fn publish_shortcuts(&mut self, state: &switchboard_core::BrowserState) {
+        let binding = |key: &str| match state.settings.get(key) {
+            Some(switchboard_core::SettingValue::Text(value)) => value.as_str(),
+            _ => "",
+        };
+        set_browser_shortcut_bindings(
+            binding("keybinding_close_tab"),
+            binding("keybinding_command_palette"),
+            binding("keybinding_focus_navigation"),
+            binding("keybinding_toggle_devtools"),
+        );
     }
 
     fn set_panels(&mut self, left: bool, right: bool) -> Result<(), Self::Error> {

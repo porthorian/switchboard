@@ -55,6 +55,7 @@ impl From<rusqlite::Error> for AppPersistenceError {
 }
 
 impl AppPersistence {
+    #[cfg(not(test))]
     pub fn open_default() -> Result<Self, AppPersistenceError> {
         Self::open_path(default_state_db_path()?)
     }
@@ -906,6 +907,7 @@ fn backup_incompatible_database(path: &Path) -> Result<Option<PathBuf>, AppPersi
     Ok(Some(backup))
 }
 
+#[cfg(not(test))]
 fn default_state_db_path() -> Result<PathBuf, AppPersistenceError> {
     resolve_state_db_path(
         std::env::var_os(ENV_STATE_DB_PATH).map(PathBuf::from),

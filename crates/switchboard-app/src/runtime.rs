@@ -73,6 +73,7 @@ pub struct AppRuntime<H: CefHost> {
     host: H,
     window_id: WindowId,
     ui_view_id: UiViewId,
+    #[cfg(test)]
     default_workspace_id: WorkspaceId,
     tab_bindings: BTreeMap<TabId, LiveTabBinding>,
     pending_restores: BTreeMap<TabId, PendingRestore>,
@@ -102,7 +103,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             .map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?
             .unwrap_or_else(|| (BrowserState::default(), 0));
         let loaded = state.clone();
-        let workspace_id = ensure_bootstrap_state(&mut state);
+        let _workspace_id = ensure_bootstrap_state(&mut state);
         if state != loaded {
             persistence
                 .commit_changes(&loaded, &state, revision)
@@ -112,6 +113,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         let initial_window_size = restored_window_size(&state);
         let mut engine = Engine::with_state(persistence, state, revision);
         host.publish_favicons(&engine.state().favicons);
+        host.publish_shortcuts(engine.state());
 
         let window_id = host
             .create_window("Switchboard", initial_window_size)
@@ -134,14 +136,16 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             host,
             window_id,
             ui_view_id,
-            default_workspace_id: workspace_id,
+            #[cfg(test)]
+            default_workspace_id: _workspace_id,
             tab_bindings: BTreeMap::new(),
             pending_restores: BTreeMap::new(),
             next_browser_generation: 1,
         })
     }
 
-    pub fn default_workspace_id(&self) -> WorkspaceId {
+    #[cfg(test)]
+    fn default_workspace_id(&self) -> WorkspaceId {
         self.default_workspace_id
     }
 
@@ -251,6 +255,11 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                     if !self.engine.state().visible_tab_ids().contains(&tab_id) {
                         return Ok(self.empty_patch());
                     }
+                    if self.engine.state().tabs[&tab_id].url == url {
+                        return self.handle_ui_command(UiCommand::Reload {
+                            tab_id: Some(tab_id),
+                        });
+                    }
                     return self.handle_intent(Intent::Navigate { tab_id, url });
                 }
                 self.handle_ui_command(UiCommand::NavigateActive { url })
@@ -263,19 +272,20 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 Ok(self.empty_patch())
             }
             UiCommand::FindInPage {
+                tab_id,
                 text,
                 backwards,
                 find_next,
             } => {
-                if let Some(binding) = self.active_binding() {
+                if let Some(binding) = self.visible_binding(tab_id) {
                     self.host
                         .find_in_page(binding.view_id, &text, backwards, find_next)
                         .map_err(RuntimeError::Host)?;
                 }
                 Ok(self.empty_patch())
             }
-            UiCommand::StopFinding => {
-                if let Some(binding) = self.active_binding() {
+            UiCommand::StopFinding { tab_id } => {
+                if let Some(binding) = self.visible_binding(tab_id) {
                     self.host
                         .find_in_page(binding.view_id, "", false, false)
                         .map_err(RuntimeError::Host)?;
@@ -320,9 +330,9 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 tab_ids,
                 completed_at_ms: now_ms(),
             }),
-            UiCommand::SetUiOverlay { .. }
-            | UiCommand::SetBrowserMode { .. }
-            | UiCommand::SyncKeybindings { .. } => Ok(self.empty_patch()),
+            UiCommand::SetUiOverlay { .. } | UiCommand::SetBrowserMode { .. } => {
+                Ok(self.empty_patch())
+            }
             UiCommand::SetFocusMode { active } => {
                 self.host
                     .set_focus_mode(active)
@@ -370,31 +380,31 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 self.handle_intent(Intent::NewWorkspace { profile_id, name })
             }
             UiCommand::NewProfile { name } => self.handle_intent(Intent::NewProfile { name }),
-            UiCommand::GoBack => {
-                if let Some(binding) = self.active_binding() {
+            UiCommand::GoBack { tab_id } => {
+                if let Some(binding) = self.visible_binding(tab_id) {
                     self.host
                         .go_back(binding.view_id)
                         .map_err(RuntimeError::Host)?;
                 }
                 Ok(self.empty_patch())
             }
-            UiCommand::GoForward => {
-                if let Some(binding) = self.active_binding() {
+            UiCommand::GoForward { tab_id } => {
+                if let Some(binding) = self.visible_binding(tab_id) {
                     self.host
                         .go_forward(binding.view_id)
                         .map_err(RuntimeError::Host)?;
                 }
                 Ok(self.empty_patch())
             }
-            UiCommand::Reload => {
-                if let Some(binding) = self.active_binding() {
+            UiCommand::Reload { tab_id } => {
+                if let Some(binding) = self.visible_binding(tab_id) {
                     self.host
                         .reload(binding.view_id)
                         .map_err(RuntimeError::Host)?;
                 }
                 Ok(self.empty_patch())
             }
-            UiCommand::ToggleDevTools => {
+            UiCommand::ToggleDevTools {} => {
                 self.host
                     .toggle_dev_tools_for_active_content()
                     .map_err(RuntimeError::Host)?;
@@ -441,6 +451,10 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         let previous_icons = self.engine.state().favicons.clone();
         let patch = self.engine.dispatch(intent).map_err(RuntimeError::Engine)?;
         if !patch.ops.is_empty() {
+            if patch.ops.iter().any(|op| matches!(op,
+                switchboard_core::PatchOp::SettingChanged { key, .. } if key.starts_with("keybinding_"))) {
+                self.host.publish_shortcuts(self.engine.state());
+            }
             if !std::sync::Arc::ptr_eq(&previous_icons, &self.engine.state().favicons) {
                 self.host.publish_favicons(&self.engine.state().favicons);
             }
@@ -573,7 +587,8 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         }
     }
 
-    pub fn active_tab_id(&self, workspace_id: WorkspaceId) -> Option<TabId> {
+    #[cfg(test)]
+    fn active_tab_id(&self, workspace_id: WorkspaceId) -> Option<TabId> {
         self.engine
             .state()
             .workspaces
@@ -598,8 +613,11 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         self.engine.state().active_profile_id
     }
 
-    fn active_binding(&self) -> Option<ContentBinding> {
-        let tab_id = self.resolve_active_tab_id()?;
+    fn visible_binding(&self, target: Option<TabId>) -> Option<ContentBinding> {
+        let tab_id = target.or_else(|| self.resolve_active_tab_id())?;
+        if !self.engine.state().visible_tab_ids().contains(&tab_id) {
+            return None;
+        }
         self.tab_bindings
             .get(&tab_id)
             .map(|binding| binding.content)
@@ -627,32 +645,20 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         let width_changed = setting_int(state, WINDOW_WIDTH_SETTING_KEY) != Some(width_value);
         let height_changed = setting_int(state, WINDOW_HEIGHT_SETTING_KEY) != Some(height_value);
         if !width_changed && !height_changed {
-            let revision = self.revision();
-            return Ok(Patch {
-                ops: Vec::new(),
-                from_revision: revision,
-                to_revision: revision,
-            });
+            return Ok(self.empty_patch());
         }
-
-        let mut patch = Patch {
-            ops: Vec::new(),
-            from_revision: self.revision(),
-            to_revision: self.revision(),
-        };
-        if width_changed {
-            patch = self.handle_intent(Intent::SettingSet {
-                key: WINDOW_WIDTH_SETTING_KEY.to_owned(),
-                value: SettingValue::Int(width_value),
-            })?;
-        }
-        if height_changed {
-            patch = self.handle_intent(Intent::SettingSet {
-                key: WINDOW_HEIGHT_SETTING_KEY.to_owned(),
-                value: SettingValue::Int(height_value),
-            })?;
-        }
-        Ok(patch)
+        self.handle_intent(Intent::UpdateSettings {
+            changes: BTreeMap::from([
+                (
+                    WINDOW_WIDTH_SETTING_KEY.into(),
+                    SettingValue::Int(width_value),
+                ),
+                (
+                    WINDOW_HEIGHT_SETTING_KEY.into(),
+                    SettingValue::Int(height_value),
+                ),
+            ]),
+        })
     }
 
     fn sync_runtime_views(&mut self) -> Result<(), RuntimeError<H::Error>> {
@@ -858,7 +864,8 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         Ok(self.empty_patch())
     }
 
-    pub fn ui_shell_state_json(&self) -> String {
+    #[cfg(test)]
+    fn ui_shell_state_json(&self) -> String {
         serde_json::to_string(&self.ui_snapshot()).unwrap_or_else(|error| {
             format!(
                 "{{\"revision\":{},\"error\":{}}}",
@@ -1845,6 +1852,8 @@ mod tests {
             "first resize should emit settings patch ops"
         );
 
+        assert_eq!(patch.ops.len(), 2);
+        assert_eq!(patch.to_revision, patch.from_revision + 1);
         let width = runtime
             .engine()
             .state()
@@ -1992,7 +2001,7 @@ mod tests {
         let revision = runtime.revision();
 
         let patch = runtime
-            .handle_ui_command(UiCommand::ToggleDevTools)
+            .handle_ui_command(UiCommand::ToggleDevTools {})
             .expect("devtools toggle should succeed");
         assert!(patch.ops.is_empty());
         assert_eq!(patch.from_revision, revision);
@@ -2175,6 +2184,46 @@ mod tests {
             })
             .collect();
         assert_eq!(created_profiles.len(), 2);
+    }
+
+    #[test]
+    fn pane_commands_are_limited_to_the_requested_visible_browser() {
+        let mut app = AppRuntime::bootstrap(MockCefHost::default(), "test").unwrap();
+        let workspace_id = app.default_workspace_id();
+        app.handle_ui_command(UiCommand::NewTab {
+            workspace_id: workspace_id.0,
+            url: Some("https://a.test".into()),
+            make_active: true,
+        })
+        .unwrap();
+        commit_pending(&mut app);
+        app.handle_ui_command(UiCommand::NewSidePage {
+            url: "https://b.test".into(),
+        })
+        .unwrap();
+        commit_pending(&mut app);
+        let side = app.engine.state().workspaces[&workspace_id]
+            .secondary_tab_id
+            .unwrap();
+        let secondary_view = app.tab_bindings[&side].content.view_id;
+        let command = UiCommand::Reload { tab_id: Some(side) };
+        app.handle_ui_command(command.clone()).unwrap();
+        assert!(
+            matches!(app.host.events().last(), Some(HostEvent::ContentHistoryAction { view_id, action: "reload" }) if *view_id == secondary_view)
+        );
+        app.handle_ui_command(UiCommand::ClearSplit {
+            workspace_id: workspace_id.0,
+        })
+        .unwrap();
+        let count = app.host.events().len();
+        app.handle_ui_command(command).unwrap();
+        app.handle_ui_command(UiCommand::SubmitAddress {
+            tab_id: Some(side),
+            text: "https://other.test".into(),
+        })
+        .unwrap();
+        assert_eq!(app.host.events().len(), count);
+        assert_eq!(app.engine.state().tabs[&side].url, "https://b.test");
     }
 
     #[test]

@@ -176,20 +176,39 @@ pub fn address(state: &BrowserState, input: &str) -> Option<(String, Option<&'st
     allowed_content_url(&url).then_some((url, Some(*name)))
 }
 
-fn match_score(needle: &str, title: &str, subtitle: &str) -> Option<u8> {
-    if needle.is_empty() {
-        return Some(1);
+struct Matcher<'a> {
+    needle: &'a str,
+    buffer: String,
+}
+
+impl Matcher<'_> {
+    fn field(&mut self, text: &str) -> u8 {
+        // A single query can scan many visits. Reuse the same allocation for
+        // ASCII titles and URLs, preserving Unicode lowercase for other text.
+        if text.is_ascii() {
+            self.buffer.clear();
+            self.buffer.push_str(text);
+            self.buffer.make_ascii_lowercase();
+        } else {
+            self.buffer = text.to_lowercase();
+        }
+        if self.buffer == self.needle {
+            4
+        } else if self.buffer.starts_with(self.needle) {
+            3
+        } else if self.buffer.contains(self.needle) {
+            2
+        } else {
+            0
+        }
     }
-    let title = title.to_lowercase();
-    let subtitle = subtitle.to_lowercase();
-    if title == needle || subtitle == needle {
-        Some(4)
-    } else if title.starts_with(needle) || subtitle.starts_with(needle) {
-        Some(3)
-    } else if title.contains(needle) || subtitle.contains(needle) {
-        Some(2)
-    } else {
-        None
+
+    fn score(&mut self, title: &str, subtitle: &str) -> Option<u8> {
+        if self.needle.is_empty() {
+            return Some(1);
+        }
+        let score = self.field(title).max(self.field(subtitle));
+        (score > 0).then_some(score)
     }
 }
 
@@ -198,18 +217,37 @@ type Rank = (u8, u64, i64);
 struct Hits {
     rows: Vec<(Rank, SearchResult)>,
     limit: usize,
+    group_visits: bool,
 }
 
 impl Hits {
     // Construct only competitive rows and look up icons only for the final list.
     fn add(&mut self, rank: Rank, title: &str, make: impl FnOnce() -> SearchResult) {
+        if self.rows.len() == self.limit && self.rows.last().is_none_or(|(last, _)| *last > rank) {
+            return;
+        }
         let at = self.rows.partition_point(|(other, row)| {
             *other > rank || (*other == rank && row.title.as_str() <= title)
         });
         if at >= self.limit {
             return;
         }
-        self.rows.insert(at, (rank, make()));
+        let row = make();
+        // Check only competitive candidates, keeping memory bounded by the
+        // result limit even for years of history. Preserve visits in History.
+        if self.group_visits && row.kind == SearchResultKind::History {
+            if let Some(previous) = self
+                .rows
+                .iter()
+                .position(|(_, hit)| hit.kind == SearchResultKind::History && hit.url == row.url)
+            {
+                if previous < at {
+                    return;
+                }
+                self.rows.remove(previous);
+            }
+        }
+        self.rows.insert(at, (rank, row));
         self.rows.truncate(self.limit);
     }
 }
@@ -224,19 +262,24 @@ pub fn search(state: &BrowserState, raw_query: &str, limit: usize) -> Vec<Search
         .find_map(|prefix| raw.strip_prefix(prefix).map(|value| (prefix, value.trim())))
         .unwrap_or(("", raw));
     let needle = query.to_lowercase();
+    let mut matcher = Matcher {
+        needle: &needle,
+        buffer: String::new(),
+    };
     let fallback = (mode.is_empty() && !query.is_empty())
         .then(|| address(state, query))
         .flatten();
     let mut hits = Hits {
         rows: Vec::with_capacity(limit + 1),
         limit: limit - usize::from(fallback.is_some()),
+        group_visits: mode.is_empty(),
     };
     if mode == ">" || (mode.is_empty() && !needle.is_empty()) {
         for (index, &(id, title, subtitle)) in COMMANDS.iter().enumerate() {
             if mode.is_empty() && (id.starts_with("clear_") || id == "clean") {
                 continue;
             }
-            let Some(score) = match_score(&needle, title, subtitle) else {
+            let Some(score) = matcher.score(title, subtitle) else {
                 continue;
             };
             let priority = if needle.is_empty() {
@@ -281,9 +324,9 @@ pub fn search(state: &BrowserState, raw_query: &str, limit: usize) -> Vec<Search
                 _ => continue,
             };
             let score = if mode == "tag:" {
-                match_score(&needle, &tab.tag, "")
+                matcher.score(&tab.tag, "")
             } else {
-                match_score(&needle, &tab.title, &tab.url)
+                matcher.score(&tab.title, &tab.url)
             };
             let Some(score) = score else {
                 continue;
@@ -329,14 +372,23 @@ pub fn search(state: &BrowserState, raw_query: &str, limit: usize) -> Vec<Search
             .active_profile_id
             .and_then(|id| state.history.get(&id))
         {
+            let mut recent = 0;
             for (i, entry) in history.iter().rev().enumerate() {
-                if needle.is_empty() && i >= limit {
-                    break;
-                }
-                if mode.is_empty() && open_addresses.contains(entry.url.as_str()) {
+                if needle.is_empty() {
+                    if recent == limit {
+                        break;
+                    }
+                    if mode.is_empty() && !open_addresses.insert(entry.url.as_str()) {
+                        continue;
+                    }
+                    recent += 1;
+                } else if mode.is_empty()
+                    && (open_addresses.contains(entry.url.as_str())
+                        || fallback.as_ref().is_some_and(|(url, _)| url == &entry.url))
+                {
                     continue;
                 }
-                let Some(score) = match_score(&needle, &entry.title, &entry.url) else {
+                let Some(score) = matcher.score(&entry.title, &entry.url) else {
                     continue;
                 };
                 let title = if entry.title.trim().is_empty() {
@@ -454,6 +506,41 @@ mod tests {
         );
         assert_eq!(search(&state, ">clear", 4).len(), 2);
         assert!(search(&state, "history:zzzz", 8).is_empty());
+    }
+
+    #[test]
+    fn suggestions_group_revisits_but_history_preserves_each_visit() {
+        let mut state = BrowserState::default();
+        let profile_id = state.add_profile("Work");
+        for (i, path) in ["one", "two", "one", "two", "three", "one"]
+            .iter()
+            .enumerate()
+        {
+            apply_intent(
+                &mut state,
+                Intent::RecordHistory {
+                    profile_id,
+                    url: format!("https://site.test/{path}"),
+                    title: format!("Référence {i}"),
+                    visited_at_ms: i as i64 + 1,
+                },
+            )
+            .unwrap();
+        }
+        let urls = |query| {
+            search(&state, query, 10)
+                .into_iter()
+                .filter(|hit| hit.kind == SearchResultKind::History)
+                .map(|hit| hit.url.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(urls("history:").len(), 6);
+        assert_eq!(urls("history:RéF").len(), 6);
+        assert_eq!(urls("RÉF"), urls(""));
+        assert_eq!(urls("").len(), 3);
+        assert_eq!(search(&state, "", 3)[0].title, "Référence 5");
+        assert_eq!(search(&state, "", 3).len(), 3);
+        assert!(urls("https://site.test/one").is_empty());
     }
 
     #[test]

@@ -779,23 +779,10 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             state.clear_unused_favicons(profile_id);
         }
         Intent::SettingSet { key, value } => {
-            if key.starts_with("keybinding_") {
-                if let SettingValue::Text(candidate) = &value {
-                    let duplicate = state.settings.iter().any(|(other_key, other_value)| {
-                        other_key != &key
-                            && other_key.starts_with("keybinding_")
-                            && matches!(other_value, SettingValue::Text(existing) if existing.eq_ignore_ascii_case(candidate))
-                    });
-                    if duplicate {
-                        return Err(ReduceError::AmbiguousKeybinding(candidate.clone()));
-                    }
-                }
-            }
-            if key == WARM_POOL_BUDGET_KEY {
-                enforce = true;
-            }
-            state.settings.insert(key.clone(), value.clone());
-            ops.push(PatchOp::SettingChanged { key, value });
+            enforce = apply_settings(state, BTreeMap::from([(key, value)]), &mut ops)?;
+        }
+        Intent::UpdateSettings { changes } => {
+            enforce = apply_settings(state, changes, &mut ops)?;
         }
     }
 
@@ -803,6 +790,58 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
         enforce_lifecycle_policy(state, &mut ops);
     }
     Ok(deduplicate_upserts(ops))
+}
+
+fn shortcut_key(value: &str) -> String {
+    let lower = value.to_ascii_lowercase();
+    let mut tokens: Vec<_> = lower
+        .split('+')
+        .map(|token| match token.trim() {
+            "meta" => "mod",
+            "esc" => "escape",
+            "return" => "enter",
+            "spacebar" => "space",
+            other => other,
+        })
+        .collect();
+    tokens.sort_unstable();
+    tokens.dedup();
+    tokens.join("+")
+}
+
+fn apply_settings(
+    state: &mut BrowserState,
+    changes: BTreeMap<String, SettingValue>,
+    ops: &mut Vec<PatchOp>,
+) -> Result<bool, ReduceError> {
+    // Validate the final combination so exchanging two shortcuts is atomic.
+    if changes.keys().any(|key| key.starts_with("keybinding_")) {
+        let mut bindings = BTreeSet::new();
+        for (key, value) in state
+            .settings
+            .iter()
+            .filter(|(key, _)| !changes.contains_key(*key))
+            .chain(&changes)
+        {
+            if key.starts_with("keybinding_") {
+                if let SettingValue::Text(binding) = value {
+                    if !bindings.insert(shortcut_key(binding)) {
+                        return Err(ReduceError::AmbiguousKeybinding(binding.clone()));
+                    }
+                }
+            }
+        }
+    }
+    let mut budget_changed = false;
+    for (key, value) in changes {
+        if state.settings.get(&key) == Some(&value) {
+            continue;
+        }
+        budget_changed |= key == WARM_POOL_BUDGET_KEY;
+        state.settings.insert(key.clone(), value.clone());
+        ops.push(PatchOp::SettingChanged { key, value });
+    }
+    Ok(budget_changed)
 }
 
 fn create_tab(
@@ -1157,7 +1196,7 @@ fn place_tab(
         return Err(ReduceError::InvalidSelection);
     }
     let placement = match placement {
-        PagePlacement::Indent => {
+        PagePlacement::Indent {} => {
             let siblings = open_siblings(state, tab.workspace_id, tab.parent_tab_id);
             let target = siblings
                 .iter()
@@ -1167,7 +1206,7 @@ fn place_tab(
                 .ok_or(ReduceError::InvalidSelection)?;
             PagePlacement::Inside { target }
         }
-        PagePlacement::Outdent => PagePlacement::After {
+        PagePlacement::Outdent {} => PagePlacement::After {
             target: tab.parent_tab_id.ok_or(ReduceError::InvalidSelection)?,
         },
         other => other,
@@ -2210,6 +2249,32 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_settings_validate_the_final_combination_and_rollback_together() {
+        let (mut state, _, _) = state();
+        let keys = |a: &str, b: &str| Intent::UpdateSettings {
+            changes: BTreeMap::from([
+                (
+                    "keybinding_focus_navigation".into(),
+                    SettingValue::Text(a.into()),
+                ),
+                ("keybinding_close_tab".into(), SettingValue::Text(b.into())),
+            ]),
+        };
+        apply_intent(&mut state, keys("mod+l", "mod+w")).unwrap();
+        let swapped = apply_intent(&mut state, keys("mod+w", "mod+l")).unwrap();
+        assert_eq!(swapped.len(), 2);
+        let saved = state.settings.clone();
+        assert!(matches!(
+            apply_intent(&mut state, keys("mod+shift+p", "shift+meta+p")),
+            Err(ReduceError::AmbiguousKeybinding(_))
+        ));
+        assert_eq!(state.settings, saved);
+        assert!(apply_intent(&mut state, keys("mod+w", "mod+l"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn undoing_a_completed_range_preserves_the_position_of_each_page() {
         let (mut state, _, workspace) = state();
         let [a, b, c, d, e] = ["a", "b", "c", "d", "e"]
@@ -2278,7 +2343,7 @@ mod tests {
             &mut state,
             Intent::PlaceTab {
                 tab_id: b,
-                placement: PagePlacement::Indent,
+                placement: PagePlacement::Indent {},
             },
         )
         .unwrap();
@@ -2288,7 +2353,7 @@ mod tests {
             &mut state,
             Intent::PlaceTab {
                 tab_id: b,
-                placement: PagePlacement::Outdent,
+                placement: PagePlacement::Outdent {},
             },
         )
         .unwrap();

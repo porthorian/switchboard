@@ -31,12 +31,15 @@ function shortcutGuide() {
   ];
 }
 function escapeShell() {
-  if (popupType) closePopup();
+  if (dragged) cancelMove();
+  else if (dragRatio) endResize();
+  else if (popupType) closePopup();
   else if (!$('url').hidden) cancelAddress();
   else if (!$('find-bar').hidden) stopFind();
   else if (selected.size) action('clear_selection');
   else if (insertMode) setInsert(false);
   else if (focusMode) setFocus(false);
+  else if (drawer) dismissDrawer();
   else if (rightOpen) action('toggle_right');
   else document.activeElement?.blur();
 }
@@ -80,10 +83,12 @@ function popupKeys(event) {
   const next = index < 0 ? (reverse ? controls.length - 1 : 0) : (index + (reverse ? -1 : 1) + controls.length) % controls.length;
   controls[next].focus();
 }
-window.__switchboardHostShortcut = name => {
+window.__switchboardHostShortcut = (name, source) => {
+  if (source !== primary()?.id && source !== secondary()?.id) return;
   if (name === 'enter_browser_mode') return escapeShell();
   if (popupType) closePopup();
-  action(name);
+  const paneAction = ['focus_navigation', 'copy', 'reload', 'find', 'back', 'forward', 'close_tab'].includes(name);
+  action(name, paneAction ? model.tabs.get(source) : primary());
 };
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented || event.isComposing) return;

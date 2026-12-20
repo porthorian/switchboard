@@ -203,6 +203,7 @@ let focusMode = false;
 let insertMode = false;
 let geometry = 'true:false';
 let showCompactSidebar = false;
+let drawer = null;
 let bindingSignature = '';
 let noticeTimer;
 function notify(text) {
@@ -220,9 +221,19 @@ function setInsert(value) {
   $('mode').title = value ? 'Return to Browser mode  Esc' : 'Insert mode  I';
   post('set_browser_mode', {active: !value});
 }
+// Reveal the trusted address bar when a focused page changes sites.
+let focusedSites;
+function visibleSites() {
+  return [primary(), secondary()].map(tab => {
+    if (!tab) return '';
+    try { return tab.id + ' ' + new URL(tab.url).origin; }
+    catch { return tab.id + ' ' + tab.url; }
+  }).join('|');
+}
 function setFocus(value) {
   if (focusMode === value) return;
   focusMode = value;
+  focusedSites = value ? visibleSites() : null;
   post('set_focus_mode', {active: value});
   renderGeometry();
 }
@@ -231,13 +242,23 @@ function renderGeometry() {
   if (!compactSplit) showCompactSidebar = false;
   const left = leftOpen && (!compactSplit || showCompactSidebar) &&
     !(rightOpen && innerWidth < (secondary() ? 1130 : 940));
-  const layout = left + ':' + rightOpen;
+  // Keep two usable web views on small windows. A temporary drawer reuses
+  // the popover mask instead of forcing both websites through a tiny reflow.
+  const dockLeft = left && !compactSplit;
+  const dockRight = rightOpen && innerWidth >= (secondary() ? 890 : 720);
+  const layout = dockLeft + ':' + dockRight;
   if (geometry !== layout) {
     geometry = layout;
-    post('set_panels', {left, right: rightOpen});
+    post('set_panels', {left: dockLeft, right: dockRight});
   }
-  root.style.setProperty('--left', left ? '218px' : '0px');
-  root.style.setProperty('--right', rightOpen ? '318px' : '0px');
+  root.style.setProperty('--left', dockLeft ? '218px' : '0px');
+  root.style.setProperty('--right', dockRight ? '318px' : '0px');
+  const previousDrawer = drawer;
+  drawer = focusMode ? null : left && !dockLeft ? $('sidebar') : rightOpen && !dockRight ? $('side-panel') : null;
+  if (previousDrawer !== drawer) {
+    previousDrawer?.classList.remove('drawer');
+    drawer?.classList.add('drawer');
+  }
   root.classList.toggle('no-left', !left);
   const revealing = $('sidebar').hidden && left && !focusMode;
   $('sidebar').hidden = !left || focusMode;
@@ -251,6 +272,7 @@ function renderGeometry() {
   $('toolbar').hidden = focusMode;
   $('sidebar-toggle').setAttribute('aria-pressed', String(!left));
   $('side-toggle').setAttribute('aria-pressed', String(rightOpen));
+  if (previousDrawer !== drawer && !popupType) placePopup();
   $('divider').hidden = !secondary() || focusMode;
   if (!$('divider').hidden && !dragRatio) {
     const ratio = workspace().split_ratio;
@@ -258,6 +280,18 @@ function renderGeometry() {
     $('divider').setAttribute('aria-valuenow', Math.round(ratio * 100));
   }
 }
+function dismissDrawer() {
+  if (!drawer) return;
+  if (drawer === $('sidebar')) showCompactSidebar = false;
+  else rightOpen = false;
+  renderGeometry();
+}
+$('stage').addEventListener('pointerdown', event => {
+  if (!drawer) return;
+  event.preventDefault();
+  event.stopPropagation();
+  dismissDrawer();
+}, true);
 function renderDestination(tab, side) {
   const prefix = side ? 'side-' : 'address-';
   const control = $(side ? 'side-address' : 'address-title');
@@ -286,7 +320,8 @@ function renderDestination(tab, side) {
   }
   label.hidden = !!url && (name === origin.textContent || (url !== 'about:blank' && (!tab.title || tab.title === url)));
   if (label.textContent !== name) label.textContent = name;
-  control.title = (url || 'Search or enter an address') + (side ? ' · Edit side page' : '  ⌘L');
+  control.title = (url || 'Search or enter an address') + (side ? ' · Edit side page' : '') +
+    '  ' + keyLabel(model.settings.keybinding_focus_navigation);
   control.setAttribute('aria-label', (side ? 'Edit side page address' : 'Edit address') + (url ? ', ' + url : ''));
   const key = [tab?.id, tab?.favicon_id, url === 'about:blank'].join('-');
   if (badge.dataset.key !== key) {
@@ -307,10 +342,10 @@ function renderShell() {
     renderedWorkspace = ws.id;
     needsRows = needsRail = true;
   }
+  if (focusMode && focusedSites !== visibleSites()) setFocus(false);
   if (changed) {
     renderedPrimary = active?.id;
     if (insertMode) setInsert(false);
-    if (focusMode && !active) setFocus(false);
     cancelAddress();
     stopFind();
     for (let parent = active?.parent_tab_id, depth = 0; parent && depth++ < ws.tab_order.length; parent = model.tabs.get(parent)?.parent_tab_id) {
@@ -335,6 +370,7 @@ function renderShell() {
   const side = secondary();
   $('destinations').classList.toggle('paired', !!side);
   if (editingTab && editingTab !== active?.id && editingTab !== side?.id) cancelAddress();
+  if (findingTab && findingTab !== active?.id && findingTab !== side?.id) stopFind();
   renderDestination(active, false);
   renderDestination(side, true);
   renderGeometry();
@@ -343,14 +379,16 @@ function renderShell() {
   if (workspaceChanged) $('pages').scrollTop = scrollPositions.get(ws.id) || 0;
   if (changed && active) revealPage(active.id);
   renderPages();
+  const bindings = JSON.stringify(keyboardSettings());
+  if (bindings !== bindingSignature) {
+    bindingSignature = bindings;
+    const label = keyLabel(model.settings.keybinding_command_palette);
+    $('start').querySelector('kbd').textContent = label;
+    $('new-page').title = 'Lazy Search  ' + label;
+    $('new-page').setAttribute('aria-label', $('new-page').title);
+  }
   if (rightOpen) renderPanel();
   if (needsTimer) scheduleWake();
-  const bindings = keyboardSettings();
-  const signature = JSON.stringify(bindings);
-  if (signature !== bindingSignature) {
-    bindingSignature = signature;
-    post('sync_keybindings', bindings);
-  }
   if (restoreFrames.size) {
     const frames = Array.from(restoreFrames);
     restoreFrames.clear();
@@ -369,11 +407,13 @@ function renderWorkspaces() {
     const ws = model.workspaces.get(id);
     const control = button('workspace', ws.name, () => {
       if (workspace()?.id === id) workspaceMenu(control, ws);
-      else post('switch_workspace', {workspace_id: id});
+      else {
+        dismissDrawer();
+        post('switch_workspace', {workspace_id: id});
+      }
     });
     control.textContent = workspaceIcon(ws);
     control.title = ws.name;
-    control.draggable = true;
     control.dataset.workspace = id;
     control.setAttribute('aria-haspopup', 'menu');
     if (id === workspace().id) control.setAttribute('aria-current', 'true');
@@ -435,9 +475,11 @@ function selectPage(event, id) {
       for (const row of pageRows.slice(Math.min(a, b), Math.max(a, b) + 1)) selected.add(row.id);
     }
   } else if (event.shiftKey && primary() && primary().id !== id) {
+    dismissDrawer();
     post('set_secondary_tab', {workspace_id: workspace().id, tab_id: id});
   } else {
     selected.clear();
+    dismissDrawer();
     if (id !== primary()?.id) post('activate_tab', {tab_id: id});
   }
   renderPages();
@@ -451,7 +493,6 @@ function pageRow(row, tab) {
   node.title = displayName(tab) + '\n' + tab.url + (tab.tag ? '\n#' + tab.tag : '');
   node.style.setProperty('--indent', Math.min(4, depth) * 13 + 'px');
   node.dataset.page = id;
-  node.draggable = true;
   const active = id === primary()?.id;
   const side = id === secondary()?.id;
   if (active) node.setAttribute('aria-current', 'page');
@@ -554,80 +595,135 @@ $('pages').addEventListener('scroll', () => {
   requestAnimationFrame(() => { scrollQueued = false; renderPages(); });
 }, {passive: true});
 
+// Keep drags inside the shell. A single typed move is sent on release,
+// with all parent, sibling and profile checks handled by the reducer.
+const sidebar = $('sidebar');
 let dragged;
 let dropTarget;
+let scrollFrame;
 function clearDrop() {
   dropTarget?.classList.remove('before', 'after', 'inside', 'over');
   dropTarget = null;
 }
-$('sidebar').addEventListener('dragstart', event => {
-  const node = event.target.closest('[draggable=true]');
-  if (!node) return;
-  dragged = { page: Number(node.dataset.page), workspace: Number(node.dataset.workspace) };
-  event.dataTransfer.setData('application/x-switchboard-row', 'move');
-  event.dataTransfer.effectAllowed = 'move';
-});
-$('sidebar').addEventListener('dragover', event => {
-  if (!dragged) return;
+function cancelMove() {
+  cancelAnimationFrame(scrollFrame);
+  scrollFrame = null;
+  dragged = null;
+  sidebar.classList.remove('moving');
   clearDrop();
-  const target = event.target.closest('[draggable=true]');
-  if (!target || (dragged.workspace && !target.dataset.workspace)) return;
-  event.preventDefault();
-  event.dataTransfer.dropEffect = 'move';
+}
+function trackMove() {
+  scrollFrame = null;
+  if (!dragged?.moving) return;
+  const {x, y, page, workspace} = dragged;
+  const hit = document.elementFromPoint(x, y);
+  const list = hit?.closest('#pages, #rail');
+  if (list) {
+    const area = list.getBoundingClientRect();
+    const direction = y < area.top + 16 ? -1 : y > area.bottom - 16 ? 1 : 0;
+    if (direction && (direction < 0 ? list.scrollTop > 0 : list.scrollTop + list.clientHeight < list.scrollHeight)) {
+      list.scrollTop += direction * 7;
+      scrollFrame = requestAnimationFrame(trackMove);
+    }
+  }
+  const target = hit?.closest('.workspace, .page:not(#add-page)');
+  clearDrop();
+  if (!target || (workspace && !target.dataset.workspace) || target === dragged.source) return;
   const rect = target.getBoundingClientRect();
-  const fraction = (event.clientY - rect.top) / rect.height;
+  const fraction = (y - rect.top) / rect.height;
   dropTarget = target;
-  if (target.dataset.workspace && dragged.page) target.classList.add('over');
+  if (target.dataset.workspace && page) target.classList.add('over');
   else if (target.dataset.page && fraction > .28 && fraction < .72) target.classList.add('inside');
   else target.classList.add(fraction < .5 ? 'before' : 'after');
+}
+sidebar.addEventListener('pointerdown', event => {
+  const source = event.target.closest('.workspace, .page:not(#add-page)');
+  if (!source || event.button !== 0 || !event.isPrimary || event.target.closest('.leading button, .has-children, .row-tools')) return;
+  dragged = {source, pointer: event.pointerId, page: Number(source.dataset.page), workspace: Number(source.dataset.workspace),
+    x: event.clientX, y: event.clientY, moving: false};
 });
-$('sidebar').addEventListener('drop', event => {
-  if (!dragged || !dropTarget) return;
+sidebar.addEventListener('pointermove', event => {
+  if (!dragged || dragged.pointer !== event.pointerId) return;
+  if (!(event.buttons & 1)) return;
+  if (!dragged.moving) {
+    if (Math.hypot(event.clientX - dragged.x, event.clientY - dragged.y) < 5) return;
+    sidebar.setPointerCapture(event.pointerId);
+    sidebar.classList.add('moving');
+    dragged.moving = true;
+  }
+  dragged.x = event.clientX;
+  dragged.y = event.clientY;
+  if (!scrollFrame) scrollFrame = requestAnimationFrame(trackMove);
+});
+document.addEventListener('pointerup', event => {
+  if (!dragged || dragged.pointer !== event.pointerId) return;
+  // A fast drag can end before Chromium delivers the first pointermove.
+  if (!dragged.moving && Math.hypot(event.clientX - dragged.x, event.clientY - dragged.y) < 5) return cancelMove();
+  dragged.moving = true;
+  dragged.x = event.clientX;
+  dragged.y = event.clientY;
   event.preventDefault();
-  const workspace_id = Number(dropTarget.dataset.workspace);
-  const target = Number(dropTarget.dataset.page);
-  const after = dropTarget.classList.contains('after');
+  cancelAnimationFrame(scrollFrame);
+  trackMove();
+  const destination = dropTarget;
+  if (!destination) return cancelMove();
+  const workspace_id = Number(destination.dataset.workspace);
+  const target = Number(destination.dataset.page);
+  const after = destination.classList.contains('after');
   if (dragged.workspace && workspace_id) {
-    const before = after ? Number(dropTarget.nextElementSibling?.dataset.workspace) || null : workspace_id;
-    post('reorder_workspace', {workspace_id: dragged.workspace, before});
+    const before = after ? Number(destination.nextElementSibling?.dataset.workspace) || null : workspace_id;
+    if (before !== dragged.workspace) post('reorder_workspace', {workspace_id: dragged.workspace, before});
   } else if (dragged.page && target !== dragged.page) {
-    const kind = dropTarget.classList.contains('inside') ? 'inside' : after ? 'after' : 'before';
+    const kind = destination.classList.contains('inside') ? 'inside' : after ? 'after' : 'before';
     const placement = workspace_id ? {kind: 'workspace', workspace_id} : {kind, target};
     post('place_tab', {tab_id: dragged.page, placement});
   }
-  clearDrop();
+  cancelMove();
 });
-document.addEventListener('dragend', () => { dragged = null; clearDrop(); });
+sidebar.addEventListener('lostpointercapture', cancelMove);
+sidebar.addEventListener('pointercancel', cancelMove);
+window.addEventListener('blur', cancelMove);
 
 const divider = $('divider');
 let dragRatio;
 function setRatio(ratio) {
   post('set_split_ratio', {workspace_id: workspace().id, ratio: Math.max(.25, Math.min(.75, ratio))});
 }
+function endResize() {
+  dragRatio = null;
+  divider.classList.remove('dragging');
+  $('resize-hint').hidden = true;
+  renderGeometry();
+}
 divider.onpointerdown = event => {
-  if (event.button !== 0) return;
+  if (event.button !== 0 || !event.isPrimary) return;
   divider.setPointerCapture(event.pointerId);
   divider.classList.add('dragging');
-  dragRatio = workspace().split_ratio;
+  dragRatio = {workspace: workspace().id, pointer: event.pointerId, start: event.clientX,
+    width: $('stage').clientWidth - 8, initial: workspace().split_ratio};
 };
-divider.onpointermove = event => {
-  if (!dragRatio) return;
-  const stage = $('stage').getBoundingClientRect();
-  dragRatio = Math.max(.25, Math.min(.75, (event.clientX - stage.x - 4) / (stage.width - 8)));
-  divider.setAttribute('aria-valuenow', Math.round(100 * dragRatio));
-  divider.title = 'Primary page ' + Math.round(100 * dragRatio) + '%';
-};
-divider.onpointerup = event => {
-  divider.onpointermove(event);
-  if (dragRatio) setRatio(dragRatio);
-  dragRatio = null;
-  divider.classList.remove('dragging');
-};
-divider.onlostpointercapture = () => {
-  dragRatio = null;
-  divider.classList.remove('dragging');
-  renderGeometry();
-};
+function ratioAt(x) {
+  const {initial, start, width} = dragRatio;
+  return Math.max(.25, Math.min(.75, initial + (x - start) / width));
+}
+document.addEventListener('pointermove', event => {
+  if (!dragRatio || dragRatio.pointer !== event.pointerId || !(event.buttons & 1)) return;
+  const percent = Math.round(100 * ratioAt(event.clientX));
+  divider.setAttribute('aria-valuenow', percent);
+  const hint = $('resize-hint');
+  hint.hidden = false;
+  hint.style.setProperty('--position', percent + '%');
+  hint.textContent = percent + '%   /   ' + (100 - percent) + '%';
+});
+document.addEventListener('pointerup', event => {
+  if (!dragRatio || dragRatio.pointer !== event.pointerId) return;
+  if (workspace().id === dragRatio.workspace && secondary() && dragRatio.start !== event.clientX) {
+    setRatio(ratioAt(event.clientX));
+  }
+  endResize();
+});
+divider.onlostpointercapture = divider.onpointercancel = () => { if (dragRatio) endResize(); };
+window.addEventListener('blur', () => { if (dragRatio) endResize(); });
 divider.ondblclick = () => setRatio(.5);
 divider.onkeydown = event => {
   if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
@@ -670,15 +766,17 @@ $('url').onkeydown = event => {
     cancelAddress();
   }
 };
+let findingTab = null;
 function stopFind() {
   if ($('find-bar').hidden) return;
   $('find-bar').hidden = true;
   $('find-text').value = '';
-  post('stop_finding');
+  post('stop_finding', {tab_id: findingTab});
+  findingTab = null;
 }
 function find(backwards, find_next) {
   const text = $('find-text').value;
-  post('find_in_page', {text, backwards, find_next});
+  if (findingTab) post('find_in_page', {tab_id: findingTab, text, backwards, find_next});
 }
 $('find-text').oninput = () => find(false, false);
 $('find-text').onkeydown = event => {
@@ -697,6 +795,7 @@ function showPopup(kind, title, anchor) {
   if (!popupType) returnFocus = document.activeElement;
   popupAnchor = anchor?.getBoundingClientRect();
   popupType = kind;
+  dismissDrawer();
   popup.className = kind;
   popup.setAttribute('role', kind === 'menu' ? 'menu' : 'dialog');
   popup.setAttribute('aria-label', title);
@@ -706,7 +805,11 @@ function showPopup(kind, title, anchor) {
   if (kind !== 'picker') picker = null;
 }
 function placePopup() {
-  if (!popupType) return;
+  if (!popupType && !drawer) {
+    if (overlaySignature) post('set_ui_overlay', {visible: false, bounds: null});
+    overlaySignature = null;
+    return;
+  }
   const dim = popupType !== 'menu';
   if (popupAnchor && !dim) {
     const left = Math.max(12, Math.min(innerWidth - popup.offsetWidth - 12, popupAnchor.left + 4));
@@ -716,7 +819,7 @@ function placePopup() {
   } else {
     popup.style.left = popup.style.top = '';
   }
-  const box = popup.getBoundingClientRect();
+  const box = (popupType ? popup : drawer).getBoundingClientRect();
   const bounds = {x: Math.floor(box.left), y: Math.floor(box.top), width: Math.ceil(box.width), height: Math.ceil(box.height), dim};
   const signature = JSON.stringify(bounds);
   if (signature === overlaySignature || !bounds.width || !bounds.height) return;
@@ -727,10 +830,9 @@ function closePopup() {
   if (!popupType) return;
   popupType = '';
   picker = null;
-  overlaySignature = null;
   $('backdrop').hidden = true;
   popup.replaceChildren();
-  post('set_ui_overlay', {visible: false, bounds: null});
+  placePopup();
   if (returnFocus?.isConnected && returnFocus !== $('url')) returnFocus.focus({preventScroll: true});
 }
 new ResizeObserver(placePopup).observe(popup);

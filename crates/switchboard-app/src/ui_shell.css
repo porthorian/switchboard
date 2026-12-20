@@ -151,6 +151,7 @@ kbd {
 #url, #find-text { width: 100%; height: 100%; padding: 0 10px; color: #202021; }
 #find-bar, #feedback { position: absolute; inset: 0; background: #fff; padding: 0 4px 0 10px; }
 #feedback { background: inherit; display: grid; place-items: center; color: #303030; font-weight: 500; }
+#resize-hint { position: absolute; inset: 0; display: grid; place-items: center; background: linear-gradient(90deg, #d3d3d3 var(--position), #eee var(--position)); color: #333; font-weight: 600; font-variant-numeric: tabular-nums; }
 #address.loading::after {
   content: "";
   background: #6d8294;
@@ -188,6 +189,8 @@ h1 { font-size: 24px; color: var(--ink); letter-spacing: -.65px; font-weight: 60
 #workspaces { width: 100%; display: grid; justify-items: center; gap: 6px; }
 .workspace { border-radius: 10px; height: 38px; width: 38px; font-size: 20px; position: relative; }
 .workspace[aria-current], .workspace.over { background: var(--selected); }
+#sidebar.moving, #sidebar.moving * { cursor: grabbing; }
+#sidebar.moving :is(.workspace.over, .page.inside) { outline: 1px solid var(--accent); }
 .workspace.before::before, .workspace.after::after { content: ""; position: absolute; inset: -4px 0 auto; background: var(--accent); height: 2px; }
 .workspace.after::after { inset: auto 0 -4px; }
 #add-workspace { color: var(--muted); width: 38px; height: 38px; margin: 6px auto 0; }
@@ -242,7 +245,7 @@ footer { grid-area: 4 / 1 / 5 / 3; gap: 1px; padding-left: 15px; }
 #mode.insert { color: var(--accent); }
 #mode.insert::before { background: transparent; box-shadow: inset 0 0 0 1px var(--accent); }
 
-/* Side tools stay outside the native web view, including during live resize. */
+/* Side tools dock when both native pages can keep their reading width. */
 #side-panel {
   position: absolute;
   top: 48px;
@@ -254,6 +257,15 @@ footer { grid-area: 4 / 1 / 5 / 3; gap: 1px; padding-left: 15px; }
   padding: 0 12px 0 5px;
   overflow-y: auto;
 }
+#sidebar.drawer, #side-panel.drawer {
+  z-index: 2;
+  bottom: 8px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  border-radius: 14px;
+}
+#sidebar.drawer { left: 8px; width: 226px; padding-right: 8px; }
+#side-panel.drawer { right: 8px; width: 318px; padding-inline: 10px; }
 .panel-title, .dialog-title, .buttons, .row, .option, .picker-header, .hint, .side-actions {
   display: flex;
   align-items: center;

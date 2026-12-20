@@ -275,13 +275,19 @@ function openSettings() {
   form.append(el('div', 'details', 'Visible pages are excluded. Pages in other profiles are always unloaded.'));
   submitDialog(form, 'Save', () => {
     const bindings = new Set();
-    const changes = [];
+    const changes = {};
     for (const [key, node] of controls) {
       let value = node.value.trim();
       if (key.startsWith('keybinding_')) {
         value = value.toLowerCase();
-        if (!/^(?:(?:mod|ctrl|meta|alt|shift)\+)*(?:[a-z0-9]|space|enter|tab|backspace|delete|escape|arrowup|arrowdown|arrowleft|arrowright|home|end|pageup|pagedown)$/.test(value)) return 'Enter a shortcut such as mod+l.';
-        const canonical = value.replace('meta+', 'mod+').split('+').sort().join('+');
+        if (!/^(?:(?:mod|ctrl|meta|alt|shift)\+)*(?:[a-z0-9]|space|enter|tab|backspace|delete|arrowup|arrowdown|arrowleft|arrowright|home|end|pageup|pagedown)$/.test(value)) return 'Enter a shortcut such as mod+l.';
+        const parts = value.replaceAll('meta+', 'mod+').split('+');
+        const [key, ...mods] = parts.reverse();
+        if (new Set(mods).size !== mods.length) return 'Use each modifier only once.';
+        const canonical = ['mod', 'ctrl', 'alt', 'shift'].filter(token => mods.includes(token)).concat(key).join('+');
+        if ((mods.includes('mod') && fixedShortcuts[canonical]) || ['mod+q','mod+c','mod+v','mod+x','mod+z','mod+a','mod+shift+z'].includes(canonical)) {
+          return 'That shortcut is reserved for a browser or editing command.';
+        }
         if (bindings.has(canonical)) return 'Choose a different shortcut for each action.';
         bindings.add(canonical);
       }
@@ -295,12 +301,12 @@ function openSettings() {
           } catch { return 'Enter a valid http or https address.'; }
         }
       }
-      if (value !== model.settings[key]) changes.push({key, value});
+      if (value !== model.settings[key]) changes[key] = value;
     }
     if (Number(budget.value) !== (model.settings.warm_pool_budget ?? 8)) {
-      changes.push({key: 'warm_pool_budget', value: Number(budget.value)});
+      changes.warm_pool_budget = Number(budget.value);
     }
-    for (const change of changes) post('setting_set', change);
+    if (Object.keys(changes).length) post('update_settings', {changes});
   });
 }
 
@@ -335,7 +341,8 @@ function renderPanel() {
       const needle = filter.value.toLowerCase().trim();
       list.replaceChildren();
       for (const [group, shortcuts] of shortcutGuide()) {
-        const matches = shortcuts.filter(entry => entry.join(' ').toLowerCase().includes(needle));
+        const matches = group.toLowerCase().includes(needle) ? shortcuts
+          : shortcuts.filter(entry => entry.join(' ').toLowerCase().includes(needle));
         if (!matches.length) continue;
         list.append(el('div', 'section', group));
         for (const [label, keys] of matches) {
@@ -371,7 +378,7 @@ function renderPanel() {
     add.append(icon('plus'), label);
     const key = el('div', 'keys');
     if (primary()) key.append(el('kbd', '', '⇧'));
-    key.append(el('kbd', '', 'Space'));
+    key.append(el('kbd', '', primary() ? 'Space' : keyLabel(keyboardSettings().command_palette)));
     section.append(add, key);
     container.append(section);
   }
@@ -455,13 +462,16 @@ function action(name, tab = primary(), anchor) {
     case 'enter_insert_mode': return setInsert(true);
     case 'enter_browser_mode': return escapeShell();
     case 'focus': case 'toggle_focus': return setFocus(!focusMode && !!primary());
-    case 'focus_navigation': return editAddress();
-    case 'back': return post('go_back');
-    case 'forward': return post('go_forward');
-    case 'reload': return post('reload');
+    case 'focus_navigation': return editAddress(tab);
+    case 'back': return post('go_back', {tab_id});
+    case 'forward': return post('go_forward', {tab_id});
+    case 'reload': return post('reload', {tab_id});
     case 'find':
-      if (!primary()) return;
+      if (!tab) return;
       cancelAddress();
+      if (findingTab !== tab_id) stopFind();
+      findingTab = tab_id;
+      $('find-text').placeholder = tab === secondary() ? 'Find on side page' : 'Find on page';
       $('find-bar').hidden = false;
       $('find-text').focus();
       $('find-text').select();
