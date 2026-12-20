@@ -101,6 +101,40 @@ fn large_session_restores_one_visible_page_then_enforces_the_warm_budget() {
     assert!(app.tab_bindings.is_empty() && app.pending_restores.is_empty());
 }
 
+#[test]
+fn rapid_steps_use_committed_order_and_only_the_last_frame_can_restore() {
+    let mut db = AppPersistence::open_in_memory().unwrap();
+    db.commit(&large_session(), 1).unwrap();
+    let mut app = ready(db);
+    let ws = app.default_workspace_id();
+    let order = app.engine.state().workspaces[&ws].tab_order.clone();
+    let mut pending = Vec::new();
+    for &id in order.iter().rev().take(16) {
+        assert_eq!(app.resolve_active_tab_id(), Some(id));
+        pending.push((id, app.pending_restores[&id].generation));
+        app.handle_ui_command(UiCommand::CyclePage { backwards: true })
+            .unwrap();
+    }
+    assert_eq!(app.resolve_active_tab_id(), Some(order[183]));
+    for (id, generation) in pending {
+        app.commit_restored_frame(id, generation).unwrap();
+    }
+    assert!(app.tab_bindings.is_empty());
+    assert_eq!(app.pending_restores.len(), 1);
+    for _ in 0..17 {
+        app.handle_ui_command(UiCommand::CyclePage { backwards: false })
+            .unwrap();
+    }
+    assert_eq!(app.resolve_active_tab_id(), Some(order[0]));
+    app.handle_ui_command(UiCommand::CycleWorkspace { backwards: true })
+        .unwrap();
+    assert_ne!(app.resolve_active_workspace_id(), Some(ws));
+    assert!(app.pending_restores.is_empty());
+    app.handle_ui_command(UiCommand::CycleWorkspace { backwards: false })
+        .unwrap();
+    assert_eq!(app.resolve_active_workspace_id(), Some(ws));
+}
+
 fn timed(app: &mut AppRuntime<MockCefHost>, label: &str, commands: &[UiCommand], n: usize) {
     let payloads = commands
         .iter()

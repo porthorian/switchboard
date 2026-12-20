@@ -87,7 +87,7 @@ window.__switchboardHostShortcut = (name, source) => {
   if (source !== primary()?.id && source !== secondary()?.id) return;
   if (name === 'enter_browser_mode') return escapeShell();
   if (popupType) closePopup();
-  const paneAction = ['focus_navigation', 'copy', 'reload', 'find', 'back', 'forward', 'close_tab'].includes(name);
+  const paneAction = ['focus_navigation', 'copy', 'reload', 'find', 'back', 'forward', 'close_tab', 'enter_insert_mode'].includes(name);
   action(name, paneAction ? model.tabs.get(source) : primary());
 };
 document.addEventListener('keydown', event => {

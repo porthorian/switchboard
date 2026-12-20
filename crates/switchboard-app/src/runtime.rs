@@ -44,7 +44,7 @@ pub enum RuntimeError<HError> {
     Engine(EngineError<AppPersistenceError>),
     NoActiveWorkspace,
     NoActiveProfile,
-    BlockedContentNavigation(String),
+    BlockedContentNavigation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -174,9 +174,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         install_ui_command_handler(Some(Box::new(move |command| unsafe {
             if let Err(error) = (*runtime_ptr).handle_ui_command(command) {
                 let message = match &error {
-                    RuntimeError::BlockedContentNavigation(_) => {
-                        "Use a web address or a search term."
-                    }
+                    RuntimeError::BlockedContentNavigation => "Use a web address or a search term.",
                     RuntimeError::Engine(EngineError::Reduce(
                         switchboard_core::ReduceError::TabLocked(_),
                     )) => "Unlock this page first.",
@@ -250,7 +248,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             }
             UiCommand::SubmitAddress { text, tab_id } => {
                 let (url, _) = crate::search::address(self.engine.state(), &text)
-                    .ok_or_else(|| RuntimeError::BlockedContentNavigation(text))?;
+                    .ok_or(RuntimeError::BlockedContentNavigation)?;
                 if let Some(tab_id) = tab_id {
                     if !self.engine.state().visible_tab_ids().contains(&tab_id) {
                         return Ok(self.empty_patch());
@@ -263,6 +261,34 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                     return self.handle_intent(Intent::Navigate { tab_id, url });
                 }
                 self.handle_ui_command(UiCommand::NavigateActive { url })
+            }
+            UiCommand::CyclePage { backwards } => {
+                let Some(ws) = self
+                    .resolve_active_workspace_id()
+                    .and_then(|id| self.engine.state().workspaces.get(&id))
+                else {
+                    return Ok(self.empty_patch());
+                };
+                let Some(tab_id) = adjacent(&ws.tab_order, ws.primary_tab_id, backwards) else {
+                    return Ok(self.empty_patch());
+                };
+                self.handle_intent(Intent::ActivateTab { tab_id })
+            }
+            UiCommand::CycleWorkspace { backwards } => {
+                let Some(profile) = self
+                    .resolve_active_profile_id()
+                    .and_then(|id| self.engine.state().profiles.get(&id))
+                else {
+                    return Ok(self.empty_patch());
+                };
+                let Some(workspace_id) = adjacent(
+                    &profile.workspace_order,
+                    profile.active_workspace_id,
+                    backwards,
+                ) else {
+                    return Ok(self.empty_patch());
+                };
+                self.handle_intent(Intent::SwitchWorkspace { workspace_id })
             }
             UiCommand::SetPanels { left, right } => {
                 self.host
@@ -326,6 +352,16 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                     completed_at_ms: now_ms(),
                 })
             }
+            // Archive retention and wakeups use the host clock. The shell
+            // only schedules a reminder that a page may now be due.
+            UiCommand::WakeSnoozed {} => {
+                self.handle_intent(Intent::WakeSnoozed { now_ms: now_ms() })
+            }
+            UiCommand::CompleteTab { tab_id } | UiCommand::CloseTab { tab_id } => self
+                .handle_intent(Intent::CompleteTab {
+                    tab_id: TabId(tab_id),
+                    completed_at_ms: now_ms(),
+                }),
             UiCommand::CompleteTabs { tab_ids } => self.handle_intent(Intent::CompleteTabs {
                 tab_ids,
                 completed_at_ms: now_ms(),
@@ -426,7 +462,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         | Intent::OpenLinkFromTab { url, .. } = &intent
         {
             if !crate::search::allowed_content_url(url) {
-                return Err(RuntimeError::BlockedContentNavigation(url.clone()));
+                return Err(RuntimeError::BlockedContentNavigation);
             }
         }
 
@@ -475,7 +511,8 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         &mut self,
         event: ContentEvent,
     ) -> Result<Patch, RuntimeError<H::Error>> {
-        if let ContentEvent::BrowserClosed { tab_id, .. } = &event {
+        if let ContentEvent::BrowserClosed { tab_id, generation } = &event {
+            self.host.content_browser_closed(*tab_id, *generation);
             if let Some(pending) = self.pending_restores.get(tab_id) {
                 if !self.host.has_live_content_browser(*tab_id) {
                     self.send_server_message(
@@ -929,6 +966,16 @@ fn restored_window_size(state: &BrowserState) -> WindowSize {
     WindowSize { width, height }
 }
 
+// Resolve rapid key presses against the last committed order, even when the
+// UI has not yet painted the previous switch.
+fn adjacent<T: Copy + Eq>(order: &[T], current: Option<T>, backwards: bool) -> Option<T> {
+    let current = current?;
+    let index = order.iter().position(|&id| id == current)?;
+    let offset = if backwards { order.len() - 1 } else { 1 };
+    let next = order[(index + offset) % order.len()];
+    (next != current).then_some(next)
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1111,9 +1158,7 @@ impl<HError: Display> Display for RuntimeError<HError> {
                 write!(f, "no active workspace available for UI navigation")
             }
             Self::NoActiveProfile => write!(f, "no active profile available for UI command"),
-            Self::BlockedContentNavigation(url) => {
-                write!(f, "content navigation blocked for url: {url}")
-            }
+            Self::BlockedContentNavigation => write!(f, "content navigation blocked"),
         }
     }
 }
@@ -1189,7 +1234,7 @@ mod tests {
             url: &str,
         ) -> Result<UiViewId, Self::Error> {
             if !url.starts_with("app://ui") {
-                return Err(HostError::InvalidUiUrl(url.to_owned()));
+                return Err(HostError::InvalidUiUrl);
             }
             self.next_ui_view_id += 1;
             let view_id = UiViewId(self.next_ui_view_id);
@@ -1446,7 +1491,7 @@ mod tests {
 
         assert!(matches!(
             result,
-            Err(RuntimeError::BlockedContentNavigation(url)) if url == "app://ui/settings"
+            Err(RuntimeError::BlockedContentNavigation)
         ));
     }
 
@@ -1790,6 +1835,13 @@ mod tests {
         runtime
             .handle_ui_command(UiCommand::CloseTab { tab_id: tab_id.0 })
             .expect("close tab should succeed");
+        runtime
+            .handle_ui_command(UiCommand::WakeSnoozed {})
+            .unwrap();
+        assert!(matches!(
+            runtime.engine().state().tabs[&tab_id].status,
+            switchboard_core::TabStatus::Done { completed_at_ms, .. } if completed_at_ms > 0
+        ));
         let revision_before = runtime.revision();
 
         let patch = runtime

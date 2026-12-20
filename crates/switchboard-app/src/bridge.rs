@@ -125,6 +125,12 @@ pub enum UiCommand {
     NewSidePage {
         url: String,
     },
+    CyclePage {
+        backwards: bool,
+    },
+    CycleWorkspace {
+        backwards: bool,
+    },
     FindInPage {
         tab_id: Option<TabId>,
         text: String,
@@ -144,6 +150,7 @@ pub enum UiCommand {
     },
     SetBrowserMode {
         active: bool,
+        tab_id: Option<TabId>,
     },
     SetFocusMode {
         active: bool,
@@ -249,7 +256,6 @@ pub enum UiCommand {
     },
     CompleteTab {
         tab_id: u64,
-        completed_at_ms: i64,
     },
     CloseTab {
         tab_id: u64,
@@ -261,9 +267,7 @@ pub enum UiCommand {
         tab_id: u64,
         wake_at_ms: i64,
     },
-    WakeSnoozed {
-        now_ms: i64,
-    },
+    WakeSnoozed {},
     PermanentlyDeleteTab {
         tab_id: u64,
     },
@@ -381,7 +385,8 @@ fn valid_shortcut(value: &str) -> bool {
     let Some(key) = tokens.next_back() else {
         return false;
     };
-    if !(key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric())
+    let single_key = key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric();
+    if !single_key
         && !matches!(
             key,
             "space"
@@ -410,13 +415,22 @@ fn valid_shortcut(value: &str) -> bool {
     }
     let command = modifiers.contains("mod");
     let shift = modifiers.contains("shift");
-    !((modifiers.len() == 1
-        && command
-        && matches!(
+    let reserved = match modifiers.len() {
+        0 => matches!(
             key,
-            "q" | "t" | "k" | "f" | "r" | "s" | "y" | "c" | "x" | "v" | "z" | "a"
-        ))
-        || (modifiers.len() == 2 && command && shift && matches!(key, "s" | "t" | "z")))
+            "d" | "e" | "f" | "h" | "i" | "j" | "k" | "l" | "m" | "n" | "w" | "z"
+        ),
+        1 if shift => matches!(key, "space" | "w" | "x" | "d" | "h"),
+        _ => false,
+    };
+    !reserved
+        && !((modifiers.len() == 1
+            && command
+            && matches!(
+                key,
+                "q" | "t" | "k" | "f" | "r" | "s" | "y" | "c" | "x" | "v" | "z" | "a"
+            ))
+            || (modifiers.len() == 2 && command && shift && matches!(key, "s" | "t" | "z")))
 }
 
 fn valid_setting(key: &str, value: &SettingValue) -> bool {
@@ -512,16 +526,6 @@ impl UiCommand {
             Self::ActivateTab { tab_id } => Intent::ActivateTab {
                 tab_id: TabId(tab_id),
             },
-            Self::CloseTab { tab_id } => Intent::CloseTab {
-                tab_id: TabId(tab_id),
-            },
-            Self::CompleteTab {
-                tab_id,
-                completed_at_ms,
-            } => Intent::CompleteTab {
-                tab_id: TabId(tab_id),
-                completed_at_ms,
-            },
             Self::RestoreTab { tab_id } => Intent::RestoreTab {
                 tab_id: TabId(tab_id),
             },
@@ -529,7 +533,6 @@ impl UiCommand {
                 tab_id: TabId(tab_id),
                 wake_at_ms,
             },
-            Self::WakeSnoozed { now_ms } => Intent::WakeSnoozed { now_ms },
             Self::PermanentlyDeleteTab { tab_id } => Intent::PermanentlyDeleteTab {
                 tab_id: TabId(tab_id),
             },
@@ -606,8 +609,13 @@ impl UiCommand {
             | Self::SetPanels { .. }
             | Self::SubmitAddress { .. }
             | Self::NewSidePage { .. }
+            | Self::CyclePage { .. }
+            | Self::CycleWorkspace { .. }
             | Self::SaveWorkspace { .. }
             | Self::CompleteTabs { .. }
+            | Self::CompleteTab { .. }
+            | Self::CloseTab { .. }
+            | Self::WakeSnoozed {}
             | Self::CleanWorkspace { .. }
             | Self::GoBack { .. }
             | Self::GoForward { .. }
@@ -659,6 +667,8 @@ mod tests {
     fn strict_commands_reject_extra_fields_invalid_settings_and_native_events() {
         for command in [
             r#"{"type":"go_back","payload":1}"#,
+            r#"{"type":"wake_snoozed","now_ms":9223372036854775807}"#,
+            r#"{"type":"complete_tab","tab_id":1,"completed_at_ms":0}"#,
             r#"{"type":"search","query":"work","extra":true}"#,
             r#"{"type":"open_link_from_tab","source_tab_id":1,"generation":1,"url":"https://site.test","secondary":false}"#,
             r#"{"type":"sync_keybindings","close_tab":"d","command_palette":"space","focus_navigation":"l","toggle_devtools":"i"}"#,
@@ -666,6 +676,8 @@ mod tests {
             r#"{"type":"setting_set","key":"homepage","value":"app://ui"}"#,
             r#"{"type":"update_settings","changes":{"search_engine":"brave","arbitrary_key":"x"}}"#,
             r#"{"type":"update_settings","changes":{"keybinding_close_tab":"mod+q"}}"#,
+            r#"{"type":"update_settings","changes":{"keybinding_command_palette":"j"}}"#,
+            r#"{"type":"update_settings","changes":{"keybinding_command_palette":"shift+space"}}"#,
             r#"{"type":"setting_set","key":"keybinding_close_tab","value":"meta+mod+t"}"#,
             r#"{"type":"place_tab","tab_id":1,"placement":{"kind":"indent","target":2}}"#,
         ] {

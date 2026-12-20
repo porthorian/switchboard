@@ -83,8 +83,8 @@ pub enum HostEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostError {
-    InvalidUiUrl(String),
-    InvalidContentUrl(String),
+    InvalidUiUrl,
+    InvalidContentUrl,
     Native(String),
     #[cfg(not(target_os = "macos"))]
     UnsupportedPlatform,
@@ -93,10 +93,8 @@ pub enum HostError {
 impl Display for HostError {
     fn fmt(&self, f: &mut Formatter<'_>) -> FmtResult {
         match self {
-            Self::InvalidUiUrl(url) => write!(f, "ui view must load app://ui, got {url}"),
-            Self::InvalidContentUrl(url) => {
-                write!(f, "content view cannot load privileged app url: {url}")
-            }
+            Self::InvalidUiUrl => write!(f, "ui view must load app://ui"),
+            Self::InvalidContentUrl => write!(f, "content address rejected by policy"),
             Self::Native(message) => write!(f, "{message}"),
             #[cfg(not(target_os = "macos"))]
             Self::UnsupportedPlatform => write!(f, "native window host is only available on macOS"),
@@ -189,6 +187,8 @@ pub trait CefHost {
     fn clear_content_view(&mut self, view_id: ContentViewId) -> Result<(), Self::Error>;
 
     fn destroy_content_view(&mut self, view_id: ContentViewId) -> Result<(), Self::Error>;
+
+    fn content_browser_closed(&mut self, _tab_id: TabId, _generation: u64) {}
 
     fn has_live_content_browser(&self, _tab_id: TabId) -> bool {
         false
@@ -431,7 +431,7 @@ const DEFAULT_BROWSER_SHORTCUT_BINDINGS: BrowserShortcutBindings = BrowserShortc
 thread_local! {
     static UI_COMMAND_HANDLER: RefCell<Option<UiCommandHandler>> = RefCell::new(None);
     static CONTENT_EVENT_HANDLER: RefCell<Option<ContentEventHandler>> = RefCell::new(None);
-    static CONTENT_EVENT_QUEUE: RefCell<VecDeque<ContentEvent>> = RefCell::new(VecDeque::new());
+    static CONTENT_EVENT_QUEUE: RefCell<VecDeque<ContentEvent>> = const { RefCell::new(VecDeque::new()) };
     static CONTENT_EVENT_DISPATCHING: Cell<bool> = const { Cell::new(false) };
     static WINDOW_EVENT_HANDLER: RefCell<Option<WindowEventHandler>> = RefCell::new(None);
     static ACTIVE_CONTENT_TAB: RefCell<Option<TabId>> = const { RefCell::new(None) };
@@ -677,6 +677,11 @@ unsafe fn remember_browser_for_tab(
                 "switchboard-app: ignored duplicate live CEF browser for tab {}",
                 tab_id.0
             );
+            return false;
+        }
+        // Only an outstanding creation can install a new binding. A callback
+        // arriving after OnBeforeClose must never resurrect its browser.
+        if !CREATING_TABS.with(|creating| creating.borrow().get(&tab_id) == Some(&generation)) {
             return false;
         }
         debug_assert_eq!(
@@ -1027,19 +1032,17 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction, tab_id: TabId) -> bool 
         return false;
     }
     unsafe {
-        if matches!(
+        // Move first responder before a shortcut can hide or destroy the
+        // source web view. Otherwise the next key goes to a detached NSView.
+        if !matches!(
             action,
-            UiShortcutAction::CommandPalette
-                | UiShortcutAction::FocusNavigation
-                | UiShortcutAction::NewPage
-                | UiShortcutAction::Commands
-                | UiShortcutAction::Find
-                | UiShortcutAction::ToggleSplit
-                | UiShortcutAction::History
-                | UiShortcutAction::CopyLink
-                | UiShortcutAction::NewWorkspace
-                | UiShortcutAction::Settings
-                | UiShortcutAction::Rename
+            UiShortcutAction::Reload
+                | UiShortcutAction::Back
+                | UiShortcutAction::Forward
+                | UiShortcutAction::EnterInsertMode
+                | UiShortcutAction::EnterBrowserMode
+                | UiShortcutAction::ToggleFocus
+                | UiShortcutAction::ToggleDevTools
         ) {
             focus_browser(browser);
         }
@@ -1050,7 +1053,7 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction, tab_id: TabId) -> bool 
         if frame.is_null() {
             return false;
         }
-        let _frame_ref = CefReturnedRef(frame.cast());
+        let _frame_ref = CefRef(frame);
         let Some(execute_js) = (*frame).execute_java_script else {
             return false;
         };
@@ -1068,16 +1071,31 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction, tab_id: TabId) -> bool 
     true
 }
 
-/// CEF returns a reference from GetHost and GetMainFrame even for short-lived calls.
+/// Owns one non-null reference to a CEF interface whose first field is
+/// cef_base_ref_counted_t. GetHost and GetMainFrame also transfer a reference.
 #[cfg(target_os = "macos")]
-struct CefReturnedRef(*mut cef_base_ref_counted_t);
+#[repr(transparent)]
+struct CefRef<T>(*mut T);
 
 #[cfg(target_os = "macos")]
-impl Drop for CefReturnedRef {
+impl<T> CefRef<T> {
+    /// Give CEF a separate reference, keeping the client's original ownership.
+    unsafe fn transfer(&self) -> *mut T {
+        let base = self.0.cast::<cef_base_ref_counted_t>();
+        if let Some(add_ref) = (*base).add_ref {
+            add_ref(base);
+        }
+        self.0
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<T> Drop for CefRef<T> {
     fn drop(&mut self) {
         unsafe {
-            if let Some(release) = (*self.0).release {
-                release(self.0);
+            let base = self.0.cast::<cef_base_ref_counted_t>();
+            if let Some(release) = (*base).release {
+                release(base);
             }
         }
     }
@@ -1096,7 +1114,7 @@ unsafe fn with_browser_host(
     };
     let host = get_host(browser);
     if !host.is_null() {
-        let _host_ref = CefReturnedRef(host.cast());
+        let _host_ref = CefRef(host);
         operation(host);
     }
 }
@@ -1262,7 +1280,7 @@ impl CefHost for MockCefHost {
 
     fn create_ui_view(&mut self, window_id: WindowId, url: &str) -> Result<UiViewId, Self::Error> {
         if !is_exact_ui_url(url) {
-            return Err(HostError::InvalidUiUrl(url.to_owned()));
+            return Err(HostError::InvalidUiUrl);
         }
 
         self.next_ui_view_id += 1;
@@ -1411,14 +1429,15 @@ use switchboard_cef_sys::loader::{CefLibrary, CefSandboxContext};
 use switchboard_cef_sys::raw::{
     cef_app_t, cef_base_ref_counted_t, cef_browser_host_create_browser_fn, cef_browser_host_t,
     cef_browser_settings_t, cef_browser_t, cef_callback_t, cef_client_t, cef_dictionary_value_t,
-    cef_display_handler_t, cef_errorcode_t, cef_frame_t, cef_keyboard_handler_t,
-    cef_life_span_handler_t, cef_load_handler_t, cef_main_args_t, cef_popup_features_t, cef_rect_t,
-    cef_request_context_settings_t, cef_request_context_t, cef_request_handler_t, cef_request_t,
-    cef_resource_handler_t, cef_response_t, cef_scheme_handler_factory_t, cef_scheme_registrar_t,
-    cef_settings_t, cef_string_t, cef_string_utf16_t, cef_transition_type_t, cef_window_info_t,
-    cef_window_open_disposition_t, CEF_RUNTIME_STYLE_ALLOY, CEF_SCHEME_OPTION_CORS_ENABLED,
-    CEF_SCHEME_OPTION_DISPLAY_ISOLATED, CEF_SCHEME_OPTION_FETCH_ENABLED, CEF_SCHEME_OPTION_SECURE,
-    CEF_SCHEME_OPTION_STANDARD,
+    cef_display_handler_t, cef_errorcode_t, cef_focus_handler_t, cef_frame_t,
+    cef_keyboard_handler_t, cef_life_span_handler_t, cef_load_handler_t, cef_main_args_t,
+    cef_popup_features_t, cef_rect_t, cef_request_context_settings_t, cef_request_context_t,
+    cef_request_handler_t, cef_request_t, cef_resource_handler_t, cef_response_t,
+    cef_scheme_handler_factory_t, cef_scheme_registrar_t, cef_settings_t, cef_string_t,
+    cef_string_utf16_t, cef_transition_type_t, cef_window_info_t, cef_window_open_disposition_t,
+    CEF_RUNTIME_STYLE_ALLOY, CEF_SCHEME_OPTION_CORS_ENABLED, CEF_SCHEME_OPTION_DISPLAY_ISOLATED,
+    CEF_SCHEME_OPTION_FETCH_ENABLED, CEF_SCHEME_OPTION_SECURE, CEF_SCHEME_OPTION_STANDARD,
+    FOCUS_SOURCE_SYSTEM,
 };
 
 #[cfg(target_os = "macos")]
@@ -1511,7 +1530,6 @@ const UI_VIEW_AUTORE_SIZE_MASK: u64 = NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZ
 const CONTENT_VIEW_AUTORE_SIZE_MASK: u64 = NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZABLE;
 #[cfg(target_os = "macos")]
 const UI_SCHEME: &str = "app";
-#[cfg(target_os = "macos")]
 #[cfg(target_os = "macos")]
 const UI_SCHEME_OPTIONS: u32 = CEF_SCHEME_OPTION_STANDARD
     | CEF_SCHEME_OPTION_SECURE
@@ -1701,10 +1719,38 @@ static CEF_CLOSE_ALL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static UI_SCHEME_DECLARED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
-#[derive(Debug, Clone, Copy)]
 enum ContentBackend {
     WebKit(ObjcId),
-    Cef(ObjcId),
+    Cef(ObjcId, CefRef<cef_client_t>),
+}
+
+#[cfg(target_os = "macos")]
+impl ContentBackend {
+    fn container(&self) -> ObjcId {
+        match self {
+            Self::WebKit(view) | Self::Cef(view, _) => *view,
+        }
+    }
+
+    fn client(&self) -> Option<&SwitchboardContentClient> {
+        match self {
+            Self::Cef(_, client) => Some(unsafe { &*client.0.cast::<SwitchboardContentClient>() }),
+            Self::WebKit(_) => None,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for ContentBackend {
+    fn drop(&mut self) {
+        // Balance create_content_container's alloc/init. A pending browser
+        // keeps its parent view alive until its matching OnBeforeClose.
+        unsafe {
+            let container = self.container();
+            msg_send_void(container, sel_registerName(c"removeFromSuperview".as_ptr()));
+            msg_send_void(container, sel_registerName(c"release".as_ptr()));
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1713,7 +1759,7 @@ struct CefRuntime {
     config: CefConfig,
     _app: *mut cef_app_t,
     _ui_scheme_factory: *mut cef_scheme_handler_factory_t,
-    ui_client: *mut cef_client_t,
+    ui_client: CefRef<cef_client_t>,
     ui_request_context: *mut cef_request_context_t,
     profile_request_contexts: RefCell<HashMap<ProfileId, *mut cef_request_context_t>>,
 }
@@ -2270,23 +2316,25 @@ unsafe extern "C" fn switchboard_content_on_favicon(
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
-#[repr(C)]
 struct SwitchboardUiDisplayHandler {
     handler: cef_display_handler_t,
+    references: AtomicUsize,
 }
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct SwitchboardUiClient {
     client: cef_client_t,
-    display_handler: *mut cef_display_handler_t,
-    life_span_handler: *mut cef_life_span_handler_t,
+    references: AtomicUsize,
+    display_handler: CefRef<cef_display_handler_t>,
+    life_span_handler: CefRef<cef_life_span_handler_t>,
 }
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct SwitchboardContentDisplayHandler {
     handler: cef_display_handler_t,
+    references: AtomicUsize,
     tab_id: TabId,
     generation: u64,
     profile_id: ProfileId,
@@ -2294,8 +2342,18 @@ struct SwitchboardContentDisplayHandler {
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
+struct SwitchboardContentFocusHandler {
+    handler: cef_focus_handler_t,
+    references: AtomicUsize,
+    tab_id: TabId,
+    generation: u64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
 struct SwitchboardContentKeyboardHandler {
     handler: cef_keyboard_handler_t_switchboard,
+    references: AtomicUsize,
     tab_id: TabId,
     generation: u64,
 }
@@ -2304,6 +2362,7 @@ struct SwitchboardContentKeyboardHandler {
 #[repr(C)]
 struct SwitchboardContentLoadHandler {
     handler: cef_load_handler_t,
+    references: AtomicUsize,
     tab_id: TabId,
     generation: u64,
     main_frame_failed: AtomicBool,
@@ -2313,24 +2372,74 @@ struct SwitchboardContentLoadHandler {
 #[repr(C)]
 struct SwitchboardContentClient {
     client: cef_client_t,
+    references: AtomicUsize,
     profile_id: ProfileId,
     tab_id: TabId,
     generation: u64,
-    display_handler: *mut cef_display_handler_t,
-    keyboard_handler: *mut cef_keyboard_handler_t,
-    load_handler: *mut cef_load_handler_t,
-    life_span_handler: *mut cef_life_span_handler_t,
+    display_handler: CefRef<cef_display_handler_t>,
+    focus_handler: CefRef<cef_focus_handler_t>,
+    keyboard_handler: CefRef<cef_keyboard_handler_t>,
+    load_handler: CefRef<cef_load_handler_t>,
+    life_span_handler: CefRef<cef_life_span_handler_t>,
 }
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct SwitchboardLifeSpanHandler {
     handler: cef_life_span_handler_t,
+    references: AtomicUsize,
     tab_id: Option<TabId>,
     generation: u64,
     before_close_seen: AtomicBool,
     muted: AtomicBool,
     close_requested: AtomicBool,
+}
+
+// CEF can retain a handler beyond its client's final callback. Give each
+// interface an independent count, including the reference its owner holds.
+// The exported interface and its base must both start at offset zero.
+#[cfg(target_os = "macos")]
+macro_rules! browser_callback {
+    ($owner:ty, $interface:ty, $field:ident) => {
+        const _: () = {
+            assert!(std::mem::offset_of!($owner, $field) == 0);
+            assert!(std::mem::offset_of!($interface, base) == 0);
+        };
+        impl $owner {
+            owned_cef_callbacks!(Self, add_ref, release, one_ref, any_ref);
+
+            pub(super) fn base() -> cef_base_ref_counted_t {
+                cef_base_ref_counted_t {
+                    size: size_of::<$interface>(),
+                    add_ref: Some(Self::add_ref),
+                    release: Some(Self::release),
+                    has_one_ref: Some(Self::one_ref),
+                    has_at_least_one_ref: Some(Self::any_ref),
+                }
+            }
+        }
+    };
+}
+
+#[cfg(target_os = "macos")]
+mod browser_callbacks {
+    use super::*;
+    browser_callback!(SwitchboardUiClient, cef_client_t, client);
+    browser_callback!(SwitchboardContentClient, cef_client_t, client);
+    browser_callback!(SwitchboardContentFocusHandler, cef_focus_handler_t, handler);
+    browser_callback!(SwitchboardLifeSpanHandler, cef_life_span_handler_t, handler);
+    browser_callback!(SwitchboardUiDisplayHandler, cef_display_handler_t, handler);
+    browser_callback!(
+        SwitchboardContentDisplayHandler,
+        cef_display_handler_t,
+        handler
+    );
+    browser_callback!(
+        SwitchboardContentKeyboardHandler,
+        cef_keyboard_handler_t_switchboard,
+        handler
+    );
+    browser_callback!(SwitchboardContentLoadHandler, cef_load_handler_t, handler);
 }
 
 #[cfg(target_os = "macos")]
@@ -2617,13 +2726,18 @@ fn ref_counted_base<T>() -> cef_base_ref_counted_t {
 
 #[cfg(target_os = "macos")]
 unsafe fn cef_string_to_owned(value: *const cef_string_t) -> String {
+    cef_string_prefix(value, usize::MAX)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn cef_string_prefix(value: *const cef_string_t, max_units: usize) -> String {
     if value.is_null() {
         return String::new();
     }
     if (*value).str_.is_null() || (*value).length == 0 {
         return String::new();
     }
-    let units = slice::from_raw_parts((*value).str_, (*value).length);
+    let units = slice::from_raw_parts((*value).str_, (*value).length.min(max_units));
     String::from_utf16_lossy(units)
 }
 
@@ -2857,12 +2971,7 @@ unsafe extern "C" fn switchboard_nsapp_application_did_become_active(
     _cmd: ObjcSel,
     _notification: ObjcId,
 ) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    emit_ui_command(UiCommand::WakeSnoozed { now_ms });
+    emit_ui_command(UiCommand::WakeSnoozed {});
 }
 
 #[cfg(target_os = "macos")]
@@ -2871,7 +2980,7 @@ unsafe fn emit_window_size_from_notification(notification: ObjcId, skip_live_res
         return;
     }
 
-    let object_sel = sel_registerName(b"object\0".as_ptr() as *const c_char);
+    let object_sel = sel_registerName(c"object".as_ptr());
     if object_sel == NIL {
         return;
     }
@@ -2881,14 +2990,14 @@ unsafe fn emit_window_size_from_notification(notification: ObjcId, skip_live_res
     }
 
     if skip_live_resize {
-        let in_live_resize_sel = sel_registerName(b"inLiveResize\0".as_ptr() as *const c_char);
+        let in_live_resize_sel = sel_registerName(c"inLiveResize".as_ptr());
         if in_live_resize_sel != NIL && msg_send_bool(window, in_live_resize_sel) != NO {
             emit_window_event(WindowEvent::LiveResize);
             return;
         }
     }
 
-    let frame_sel = sel_registerName(b"frame\0".as_ptr() as *const c_char);
+    let frame_sel = sel_registerName(c"frame".as_ptr());
     if frame_sel == NIL {
         return;
     }
@@ -2924,11 +3033,10 @@ unsafe extern "C" fn switchboard_nsapp_should_handle_reopen(
     has_visible_windows: i8,
 ) -> i8 {
     if has_visible_windows == NO {
-        let windows_sel = sel_registerName(b"windows\0".as_ptr() as *const c_char);
-        let count_sel = sel_registerName(b"count\0".as_ptr() as *const c_char);
-        let object_at_index_sel = sel_registerName(b"objectAtIndex:\0".as_ptr() as *const c_char);
-        let make_key_and_order_front_sel =
-            sel_registerName(b"makeKeyAndOrderFront:\0".as_ptr() as *const c_char);
+        let windows_sel = sel_registerName(c"windows".as_ptr());
+        let count_sel = sel_registerName(c"count".as_ptr());
+        let object_at_index_sel = sel_registerName(c"objectAtIndex:".as_ptr());
+        let make_key_and_order_front_sel = sel_registerName(c"makeKeyAndOrderFront:".as_ptr());
         if windows_sel != NIL
             && count_sel != NIL
             && object_at_index_sel != NIL
@@ -2943,7 +3051,7 @@ unsafe extern "C" fn switchboard_nsapp_should_handle_reopen(
             }
         }
     }
-    let activate_sel = sel_registerName(b"activateIgnoringOtherApps:\0".as_ptr() as *const c_char);
+    let activate_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
     if activate_sel != NIL {
         msg_send_void_bool(self_, activate_sel, YES);
     }
@@ -3066,7 +3174,10 @@ unsafe extern "C" fn switchboard_ui_on_address_change(
     if browser.is_null() || frame.is_null() {
         return;
     }
-    if !(*frame).is_main.is_some_and(|is_main| is_main(frame) != 0) {
+    if !cef_frame_is_main(frame) {
+        return;
+    }
+    if url.is_null() || (*url).length > 3 * crate::bridge::MAX_BRIDGE_MESSAGE_BYTES + 128 {
         return;
     }
     let url = cef_string_to_owned(url);
@@ -3099,15 +3210,22 @@ unsafe extern "C" fn switchboard_ui_on_address_change(
                     eprintln!("switchboard-app: failed to update UI overlay: {error}");
                 }
             }
-            UiCommand::SetBrowserMode { active } => {
+            UiCommand::SetBrowserMode { active, tab_id } => {
                 WEBSITE_KEYBINDINGS_ACTIVE.with(|mode| mode.set(active));
+                if !active && !OVERLAY_VISIBLE.with(Cell::get) {
+                    if let Some(tab) = tab_id
+                        .filter(|id| VISIBLE_TABS.with(|tabs| tabs.get().contains(&Some(*id))))
+                    {
+                        focus_browser(browser_for_tab(tab));
+                    }
+                }
             }
             // Browser creation is illegal while CEF is still inside this
             // display callback. Run all stateful bridge intents on the next
             // main-queue turn so the callback has fully unwound first.
             command => defer_ui_command(command),
         },
-        Err(error) => eprintln!("switchboard-app: rejected UI bridge payload: {error:?}"),
+        Err(_) => eprintln!("switchboard-app: rejected malformed UI bridge payload"),
     }
 }
 
@@ -3119,7 +3237,7 @@ unsafe extern "C" fn switchboard_ui_client_get_display_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardUiClient;
-    (*client).display_handler
+    (*client).display_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3130,7 +3248,7 @@ unsafe extern "C" fn switchboard_ui_client_get_life_span_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardUiClient;
-    (*client).life_span_handler
+    (*client).life_span_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3141,7 +3259,7 @@ unsafe extern "C" fn switchboard_content_client_get_life_span_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardContentClient;
-    (*client).life_span_handler
+    (*client).life_span_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3171,8 +3289,11 @@ unsafe extern "C" fn switchboard_content_before_popup(
     let Some(source_tab_id) = (*handler).tab_id else {
         return 1;
     };
+    if user_gesture == 0 || target_url.is_null() || (*target_url).length > 16_384 {
+        return 1;
+    }
     let url = cef_string_to_owned(target_url);
-    if user_gesture == 0 || !crate::search::allowed_content_url(&url) {
+    if !crate::search::allowed_content_url(&url) {
         return 1;
     }
 
@@ -3205,13 +3326,14 @@ unsafe extern "C" fn switchboard_browser_after_created(
     (*handler).before_close_seen.store(false, Ordering::Release);
     CEF_OPEN_BROWSER_COUNT.fetch_add(1, Ordering::AcqRel);
     if let Some(tab_id) = (*handler).tab_id {
+        let registered = remember_browser_for_tab(tab_id, (*handler).generation, browser);
         CREATING_TABS.with(|creating| {
             let mut creating = creating.borrow_mut();
             if creating.get(&tab_id) == Some(&(*handler).generation) {
                 creating.remove(&tab_id);
             }
         });
-        if !remember_browser_for_tab(tab_id, (*handler).generation, browser)
+        if !registered
             || (*handler).close_requested.load(Ordering::Acquire)
             || CEF_CLOSE_ALL_REQUESTED.load(Ordering::Acquire)
         {
@@ -3323,8 +3445,9 @@ fn allocate_life_span_handler(
 ) -> *mut cef_life_span_handler_t {
     let on_before_popup = Some(switchboard_content_before_popup as _);
     let handler = Box::new(SwitchboardLifeSpanHandler {
+        references: AtomicUsize::new(1),
         handler: cef_life_span_handler_t {
-            base: ref_counted_base::<cef_life_span_handler_t>(),
+            base: SwitchboardLifeSpanHandler::base(),
             on_before_popup,
             on_before_popup_aborted: None,
             on_before_dev_tools_popup: None,
@@ -3345,8 +3468,9 @@ fn allocate_life_span_handler(
 #[cfg(target_os = "macos")]
 fn allocate_ui_display_handler() -> *mut cef_display_handler_t {
     let handler = Box::new(SwitchboardUiDisplayHandler {
+        references: AtomicUsize::new(1),
         handler: cef_display_handler_t {
-            base: ref_counted_base::<cef_display_handler_t>(),
+            base: SwitchboardUiDisplayHandler::base(),
             on_address_change: Some(switchboard_ui_on_address_change),
             on_title_change: None,
             on_favicon_urlchange: None,
@@ -3371,8 +3495,9 @@ fn allocate_ui_cef_client() -> *mut cef_client_t {
     let display_handler = allocate_ui_display_handler();
     let life_span_handler = allocate_life_span_handler(None, 0);
     let client = Box::new(SwitchboardUiClient {
+        references: AtomicUsize::new(1),
         client: cef_client_t {
-            base: ref_counted_base::<cef_client_t>(),
+            base: SwitchboardUiClient::base(),
             get_audio_handler: None,
             get_command_handler: None,
             get_context_menu_handler: None,
@@ -3393,8 +3518,8 @@ fn allocate_ui_cef_client() -> *mut cef_client_t {
             get_request_handler: Some(navigation_guard::<true>),
             on_process_message_received: None,
         },
-        display_handler,
-        life_span_handler,
+        display_handler: CefRef(display_handler),
+        life_span_handler: CefRef(life_span_handler),
     });
     let ptr = Box::into_raw(client);
     unsafe { &mut (*ptr).client as *mut cef_client_t }
@@ -3679,11 +3804,11 @@ unsafe extern "C" fn switchboard_content_on_address_change(
     if !cef_frame_is_main(frame) {
         return;
     }
-    let next = cef_string_to_owned(url);
-    if next.is_empty() {
+    if url.is_null() || (*url).length > 16_384 {
         return;
     }
-    if !(next.starts_with("https://") || next.starts_with("http://")) {
+    let next = cef_string_to_owned(url);
+    if !crate::search::allowed_content_url(&next) {
         return;
     }
     if !remember_browser_for_tab(tab_id, generation, browser) {
@@ -3693,11 +3818,8 @@ unsafe extern "C" fn switchboard_content_on_address_change(
     emit_content_event(ContentEvent::UrlChanged {
         tab_id,
         generation,
-        url: next.clone(),
+        url: next,
     });
-    if env_flag(ENV_CEF_VERBOSE_ERRORS) {
-        eprintln!("switchboard-app: observed content URL change -> {next}");
-    }
 }
 
 #[cfg(target_os = "macos")]
@@ -3715,7 +3837,8 @@ unsafe extern "C" fn switchboard_content_on_title_change(
     if !remember_browser_for_tab(tab_id, generation, browser) {
         return;
     }
-    let next = cef_string_to_owned(title);
+    // Bound a site's title before allocation, persistence and serialization.
+    let next = cef_string_prefix(title, 512);
     emit_content_event(ContentEvent::TitleChanged {
         tab_id,
         generation,
@@ -3807,8 +3930,8 @@ unsafe extern "C" fn switchboard_content_on_load_error(
     browser: *mut cef_browser_t,
     frame: *mut cef_frame_t,
     error_code: cef_errorcode_t,
-    error_text: *const cef_string_t,
-    failed_url: *const cef_string_t,
+    _error_text: *const cef_string_t,
+    _failed_url: *const cef_string_t,
 ) {
     if self_.is_null() || !cef_frame_is_main(frame) {
         return;
@@ -3818,25 +3941,53 @@ unsafe extern "C" fn switchboard_content_on_load_error(
         return;
     }
     (*handler).main_frame_failed.store(true, Ordering::Release);
-    let error_text = bounded_diagnostic(&cef_string_to_owned(error_text), 256);
-    let failed_url = bounded_diagnostic(&cef_string_to_owned(failed_url), 512);
+    // Page addresses and server-provided details may include credentials.
     eprintln!(
-        "switchboard-app: main-frame load failed tab={} generation={} code={} error={} url={}",
+        "switchboard-app: main-frame load failed tab={} generation={} code={}",
         (*handler).tab_id.0,
         (*handler).generation,
-        error_code,
-        error_text,
-        failed_url
+        error_code
     );
 }
 
 #[cfg(target_os = "macos")]
-fn bounded_diagnostic(value: &str, max_chars: usize) -> String {
-    let mut output: String = value.chars().take(max_chars).collect();
-    if value.chars().count() > max_chars {
-        output.push('…');
+unsafe fn accepts_content_focus(
+    tab_id: TabId,
+    generation: u64,
+    browser: *mut cef_browser_t,
+) -> bool {
+    !OVERLAY_VISIBLE.with(Cell::get)
+        && VISIBLE_TABS.with(|tabs| tabs.get().contains(&Some(tab_id)))
+        && content_browser_matches(tab_id, generation, browser)
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn content_set_focus(
+    this: *mut cef_focus_handler_t,
+    browser: *mut cef_browser_t,
+    source: c_int,
+) -> c_int {
+    // A delayed LoadURL must not steal the next keystroke from a new page,
+    // the address field or an open command palette. Accept explicit focus only.
+    if this.is_null() || source != FOCUS_SOURCE_SYSTEM {
+        return 1;
     }
-    output
+    let handler = &*this.cast::<SwitchboardContentFocusHandler>();
+    i32::from(!accepts_content_focus(
+        handler.tab_id,
+        handler.generation,
+        browser,
+    ))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn content_focus_handler(client: *mut cef_client_t) -> *mut cef_focus_handler_t {
+    if client.is_null() {
+        return std::ptr::null_mut();
+    }
+    (*client.cast::<SwitchboardContentClient>())
+        .focus_handler
+        .transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3852,10 +4003,10 @@ unsafe extern "C" fn switchboard_content_on_pre_key_event(
     }
     let handler = self_ as *mut SwitchboardContentKeyboardHandler;
     let tab_id = (*handler).tab_id;
-    if !content_browser_matches(tab_id, (*handler).generation, browser)
-        || !VISIBLE_TABS.with(|tabs| tabs.get().contains(&Some(tab_id)))
-    {
-        return 0;
+    if !accepts_content_focus(tab_id, (*handler).generation, browser) {
+        // Never forward late input to a hidden or retired website.
+        focus_browser(ui_shell_browser());
+        return 1;
     }
     let Some(action) = content_shortcut(&*event, WEBSITE_KEYBINDINGS_ACTIVE.with(Cell::get)) else {
         return 0;
@@ -3877,13 +4028,9 @@ fn content_shortcut(
     }
     let action = fallback_shortcut_action(event)?;
     let command = event.modifiers & (CEF_EVENTFLAG_COMMAND_DOWN | CEF_EVENTFLAG_CONTROL_DOWN) != 0;
-    if !command
-        && !(browser_mode && event.focus_on_editable_field == 0)
-        && !(action == UiShortcutAction::EnterBrowserMode && !browser_mode)
-    {
-        return None;
-    }
-    Some(action)
+    let browsing = browser_mode && event.focus_on_editable_field == 0;
+    let leave_insert = !browser_mode && action == UiShortcutAction::EnterBrowserMode;
+    (command || browsing || leave_insert).then_some(action)
 }
 
 #[cfg(target_os = "macos")]
@@ -3894,7 +4041,7 @@ unsafe extern "C" fn switchboard_content_client_get_display_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardContentClient;
-    (*client).display_handler
+    (*client).display_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3905,7 +4052,7 @@ unsafe extern "C" fn switchboard_content_client_get_keyboard_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardContentClient;
-    (*client).keyboard_handler
+    (*client).keyboard_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3916,7 +4063,7 @@ unsafe extern "C" fn switchboard_content_client_get_load_handler(
         return std::ptr::null_mut();
     }
     let client = self_ as *mut SwitchboardContentClient;
-    (*client).load_handler
+    (*client).load_handler.transfer()
 }
 
 #[cfg(target_os = "macos")]
@@ -3926,8 +4073,9 @@ fn allocate_content_display_handler(
     generation: u64,
 ) -> *mut cef_display_handler_t {
     let handler = Box::new(SwitchboardContentDisplayHandler {
+        references: AtomicUsize::new(1),
         handler: cef_display_handler_t {
-            base: ref_counted_base::<cef_display_handler_t>(),
+            base: SwitchboardContentDisplayHandler::base(),
             on_address_change: Some(switchboard_content_on_address_change),
             on_title_change: Some(switchboard_content_on_title_change),
             on_favicon_urlchange: Some(switchboard_content_on_favicon),
@@ -3956,8 +4104,9 @@ fn allocate_content_keyboard_handler(
     generation: u64,
 ) -> *mut cef_keyboard_handler_t {
     let handler = Box::new(SwitchboardContentKeyboardHandler {
+        references: AtomicUsize::new(1),
         handler: cef_keyboard_handler_t_switchboard {
-            base: ref_counted_base::<cef_keyboard_handler_t_switchboard>(),
+            base: SwitchboardContentKeyboardHandler::base(),
             on_pre_key_event: Some(switchboard_content_on_pre_key_event),
             on_key_event: None,
         },
@@ -3974,8 +4123,9 @@ fn allocate_content_keyboard_handler(
 #[cfg(target_os = "macos")]
 fn allocate_content_load_handler(tab_id: TabId, generation: u64) -> *mut cef_load_handler_t {
     let handler = Box::new(SwitchboardContentLoadHandler {
+        references: AtomicUsize::new(1),
         handler: cef_load_handler_t {
-            base: ref_counted_base::<cef_load_handler_t>(),
+            base: SwitchboardContentLoadHandler::base(),
             on_loading_state_change: Some(switchboard_content_on_loading_state_change),
             on_load_start: Some(switchboard_content_on_load_start),
             on_load_end: Some(switchboard_content_on_load_end),
@@ -3996,12 +4146,24 @@ fn allocate_content_cef_client(
     generation: u64,
 ) -> *mut cef_client_t {
     let display_handler = allocate_content_display_handler(profile_id, tab_id, generation);
+    let focus_handler = Box::into_raw(Box::new(SwitchboardContentFocusHandler {
+        handler: cef_focus_handler_t {
+            base: SwitchboardContentFocusHandler::base(),
+            on_take_focus: None,
+            on_set_focus: Some(content_set_focus),
+            on_got_focus: None,
+        },
+        references: AtomicUsize::new(1),
+        tab_id,
+        generation,
+    }));
     let keyboard_handler = allocate_content_keyboard_handler(tab_id, generation);
     let load_handler = allocate_content_load_handler(tab_id, generation);
     let life_span_handler = allocate_life_span_handler(Some(tab_id), generation);
     let client = Box::new(SwitchboardContentClient {
+        references: AtomicUsize::new(1),
         client: cef_client_t {
-            base: ref_counted_base::<cef_client_t>(),
+            base: SwitchboardContentClient::base(),
             get_audio_handler: None,
             get_command_handler: None,
             get_context_menu_handler: None,
@@ -4010,7 +4172,7 @@ fn allocate_content_cef_client(
             get_download_handler: None,
             get_drag_handler: None,
             get_find_handler: None,
-            get_focus_handler: None,
+            get_focus_handler: Some(content_focus_handler),
             get_frame_handler: None,
             get_permission_handler: None,
             get_jsdialog_handler: None,
@@ -4025,10 +4187,11 @@ fn allocate_content_cef_client(
         profile_id,
         tab_id,
         generation,
-        display_handler,
-        keyboard_handler,
-        load_handler,
-        life_span_handler,
+        display_handler: CefRef(display_handler),
+        focus_handler: CefRef(focus_handler.cast()),
+        keyboard_handler: CefRef(keyboard_handler),
+        load_handler: CefRef(load_handler),
+        life_span_handler: CefRef(life_span_handler),
     });
     let client_ptr = Box::into_raw(client);
     if env_flag(ENV_CEF_VERBOSE_ERRORS) {
@@ -4040,78 +4203,6 @@ fn allocate_content_cef_client(
         }
     }
     unsafe { &mut (*client_ptr).client as *mut cef_client_t }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn free_content_cef_client(client: *mut cef_client_t) {
-    if client.is_null() {
-        return;
-    }
-    let content_client = client as *mut SwitchboardContentClient;
-    let life_span_handler = (*content_client).life_span_handler;
-    if !life_span_handler.is_null() {
-        let handler = life_span_handler as *mut SwitchboardLifeSpanHandler;
-        if !(*handler).before_close_seen.load(Ordering::Acquire) {
-            eprintln!(
-                "switchboard-app: refusing to release tab {} generation {} client before OnBeforeClose",
-                (*content_client).tab_id.0,
-                (*content_client).generation
-            );
-            return;
-        }
-    }
-    let display_handler = (*content_client).display_handler;
-    if !display_handler.is_null() {
-        drop(Box::from_raw(
-            display_handler as *mut SwitchboardContentDisplayHandler,
-        ));
-    }
-    let keyboard_handler = (*content_client).keyboard_handler;
-    if !keyboard_handler.is_null() {
-        drop(Box::from_raw(
-            keyboard_handler as *mut SwitchboardContentKeyboardHandler,
-        ));
-    }
-    let load_handler = (*content_client).load_handler;
-    if !load_handler.is_null() {
-        drop(Box::from_raw(
-            load_handler as *mut SwitchboardContentLoadHandler,
-        ));
-    }
-    if !life_span_handler.is_null() {
-        drop(Box::from_raw(
-            life_span_handler as *mut SwitchboardLifeSpanHandler,
-        ));
-    }
-    drop(Box::from_raw(content_client));
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn free_ui_cef_client(client: *mut cef_client_t) {
-    if client.is_null() {
-        return;
-    }
-    let ui_client = client as *mut SwitchboardUiClient;
-    let life_span_handler = (*ui_client).life_span_handler;
-    if !life_span_handler.is_null() {
-        let handler = life_span_handler as *mut SwitchboardLifeSpanHandler;
-        if !(*handler).before_close_seen.load(Ordering::Acquire) {
-            eprintln!("switchboard-app: refusing to release UI client before OnBeforeClose");
-            return;
-        }
-    }
-    let display_handler = (*ui_client).display_handler;
-    if !display_handler.is_null() {
-        drop(Box::from_raw(
-            display_handler as *mut SwitchboardUiDisplayHandler,
-        ));
-    }
-    if !life_span_handler.is_null() {
-        drop(Box::from_raw(
-            life_span_handler as *mut SwitchboardLifeSpanHandler,
-        ));
-    }
-    drop(Box::from_raw(ui_client));
 }
 
 #[cfg(target_os = "macos")]
@@ -4382,7 +4473,7 @@ impl CefRuntime {
                 config,
                 _app: app,
                 _ui_scheme_factory: ui_scheme_factory,
-                ui_client,
+                ui_client: CefRef(ui_client),
                 ui_request_context,
                 profile_request_contexts: RefCell::new(HashMap::new()),
             }))
@@ -4436,15 +4527,13 @@ impl CefRuntime {
                 request_context,
             );
             if env_flag(ENV_CEF_VERBOSE_ERRORS) {
-                eprintln!(
-                    "switchboard-app: cef_browser_host_create_browser returned {result} for url={url}"
-                );
+                eprintln!("switchboard-app: cef_browser_host_create_browser returned {result}");
             }
 
             if result == 0 {
                 let config_summary = self.config.summary();
                 return Err(HostError::Native(format!(
-                    "CEF browser creation failed\nreason: cef_browser_host_create_browser returned 0\n  url               : {url}\n  parent_view       : {parent_view:p}\nconfiguration:\n{config_summary}"
+                    "CEF browser creation failed\nreason: cef_browser_host_create_browser returned 0\nconfiguration:\n{config_summary}"
                 )));
             }
             Ok(())
@@ -4452,7 +4541,7 @@ impl CefRuntime {
     }
 
     fn ui_client(&self) -> *mut cef_client_t {
-        self.ui_client
+        self.ui_client.0
     }
 
     fn ui_request_context(&self) -> *mut cef_request_context_t {
@@ -4758,8 +4847,7 @@ pub struct NativeMacHost {
     content_views: HashMap<ContentViewId, ContentBackend>,
     content_view_tabs: HashMap<ContentViewId, TabId>,
     content_view_windows: HashMap<ContentViewId, WindowId>,
-    cef_clients: HashMap<ContentViewId, *mut cef_client_t>,
-    retired_cef_clients: Vec<*mut cef_client_t>,
+    closing_views: HashMap<(TabId, u64), ContentBackend>,
     focus_mode: bool,
 }
 
@@ -4816,8 +4904,7 @@ impl NativeMacHost {
                 content_views: HashMap::new(),
                 content_view_tabs: HashMap::new(),
                 content_view_windows: HashMap::new(),
-                cef_clients: HashMap::new(),
-                retired_cef_clients: Vec::new(),
+                closing_views: HashMap::new(),
                 focus_mode: false,
             })
         }
@@ -4851,172 +4938,7 @@ impl NativeMacHost {
 }
 
 #[cfg(test)]
-mod tests {
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn navigation_tokens_invalidate_same_generation_favicon_callbacks() {
-        let tab = switchboard_core::TabId(u64::MAX);
-        super::invalidate_favicon_request(tab, 9, Some("https://one.example".into()));
-        let token = super::favicon_requests()
-            .lock()
-            .unwrap()
-            .get(&(tab, 9))
-            .unwrap()
-            .token;
-        assert!(super::favicon_request_current(tab, 9, token));
-        super::invalidate_favicon_request(tab, 9, None);
-        assert!(!super::favicon_request_current(tab, 9, token));
-        assert!(!super::favicon_request_current(tab, 8, token));
-        super::favicon_requests().lock().unwrap().remove(&(tab, 9));
-    }
-    #[test]
-    fn favicon_route_accepts_only_exact_numeric_asset_paths() {
-        assert_eq!(
-            super::favicon_asset_id("app://ui/favicon/1/9.png"),
-            Some((switchboard_core::ProfileId(1), 9))
-        );
-        for url in [
-            "https://ui/favicon/1/9.png",
-            "app://ui.evil/favicon/1/9.png",
-            "app://ui/favicon/1/9.png?x=1",
-            "app://ui/favicon/0/9.png",
-            "app://ui/favicon/1/../9.png",
-            "app://ui/favicon/1/%39.png",
-        ] {
-            assert_eq!(super::favicon_asset_id(url), None);
-        }
-    }
-    use super::is_exact_ui_url;
-    #[cfg(target_os = "macos")]
-    use super::{
-        allocate_content_load_handler, app_bundle_flavor_for_executable, browser_callback_action,
-        main_app_bundle_for_executable, profile_cache_path, validate_password_storage_policy,
-        AppBundleFlavor, BrowserCallbackAction, SwitchboardContentLoadHandler,
-    };
-    #[cfg(target_os = "macos")]
-    use std::path::Path;
-    #[cfg(target_os = "macos")]
-    use switchboard_core::{ProfileId, TabId};
-
-    #[test]
-    fn privileged_ui_origin_match_is_exact() {
-        assert!(is_exact_ui_url("app://ui"));
-        assert!(is_exact_ui_url("app://ui/"));
-        assert!(is_exact_ui_url("app://ui?v=1#bridge=x"));
-        assert!(!is_exact_ui_url("app://ui.evil.example"));
-        assert!(!is_exact_ui_url("https://ui"));
-        assert!(!is_exact_ui_url("app://content"));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn nested_helpers_resolve_the_outer_application_bundle() {
-        let main = Path::new("/tmp/Switchboard Dev.app/Contents/MacOS/switchboard-app");
-        assert_eq!(
-            main_app_bundle_for_executable(main).as_deref(),
-            Some(Path::new("/tmp/Switchboard Dev.app"))
-        );
-
-        let helper = Path::new(
-            "/tmp/Switchboard Dev.app/Contents/Frameworks/Switchboard Helper (GPU).app/Contents/MacOS/Switchboard Helper (GPU)",
-        );
-        assert_eq!(
-            main_app_bundle_for_executable(helper).as_deref(),
-            Some(Path::new("/tmp/Switchboard Dev.app"))
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn bundle_flavor_is_stable_for_main_and_nested_helper_executables() {
-        let qa_main = Path::new("/tmp/Switchboard Extension QA.app/Contents/MacOS/switchboard-app");
-        assert_eq!(
-            app_bundle_flavor_for_executable(qa_main),
-            AppBundleFlavor::ExtensionQa
-        );
-
-        let smoke_helper = Path::new(
-            "/tmp/Switchboard Smoke.app/Contents/Frameworks/Switchboard Helper (Renderer).app/Contents/MacOS/Switchboard Helper (Renderer)",
-        );
-        assert_eq!(
-            app_bundle_flavor_for_executable(smoke_helper),
-            AppBundleFlavor::Smoke
-        );
-
-        let unknown = Path::new("/tmp/Other.app/Contents/MacOS/other");
-        assert_eq!(
-            app_bundle_flavor_for_executable(unknown),
-            AppBundleFlavor::Unknown
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn only_smoke_bundle_may_replace_real_keychain_storage() {
-        assert!(validate_password_storage_policy(AppBundleFlavor::Dev, true, None).is_err());
-        assert!(validate_password_storage_policy(
-            AppBundleFlavor::ExtensionQa,
-            false,
-            Some("basic")
-        )
-        .is_err());
-        assert!(
-            validate_password_storage_policy(AppBundleFlavor::Smoke, true, Some("basic")).is_ok()
-        );
-        assert!(validate_password_storage_policy(AppBundleFlavor::Dev, false, None).is_ok());
-        assert!(
-            validate_password_storage_policy(AppBundleFlavor::ExtensionQa, false, None).is_ok()
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn browser_callback_attribution_rejects_stale_generations_and_refreshes_wrappers() {
-        assert_eq!(
-            browser_callback_action(None, 4, false, false),
-            BrowserCallbackAction::Insert
-        );
-        assert_eq!(
-            browser_callback_action(Some(4), 3, false, true),
-            BrowserCallbackAction::Reject
-        );
-        assert_eq!(
-            browser_callback_action(Some(4), 4, true, true),
-            BrowserCallbackAction::Keep
-        );
-        assert_eq!(
-            browser_callback_action(Some(4), 4, false, true),
-            BrowserCallbackAction::RefreshWrapper
-        );
-        assert_eq!(
-            browser_callback_action(Some(4), 4, false, false),
-            BrowserCallbackAction::Reject
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn content_load_handler_installs_all_cef_145_callbacks() {
-        let pointer = allocate_content_load_handler(TabId(7), 11);
-        assert!(!pointer.is_null());
-        unsafe {
-            assert!((*pointer).on_loading_state_change.is_some());
-            assert!((*pointer).on_load_start.is_some());
-            assert!((*pointer).on_load_end.is_some());
-            assert!((*pointer).on_load_error.is_some());
-            drop(Box::from_raw(pointer as *mut SwitchboardContentLoadHandler));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn profile_cache_is_a_direct_child_of_the_cef_root() {
-        let root = Path::new("/private/tmp/switchboard-cef-root");
-        let path = profile_cache_path(root, ProfileId(9));
-        assert_eq!(path, root.join("profile-9"));
-        assert_eq!(path.parent(), Some(root));
-    }
-}
+mod tests;
 
 #[cfg(target_os = "macos")]
 impl CefHost for NativeMacHost {
@@ -5092,7 +5014,7 @@ impl CefHost for NativeMacHost {
 
     fn create_ui_view(&mut self, window_id: WindowId, url: &str) -> Result<UiViewId, Self::Error> {
         if !is_exact_ui_url(url) {
-            return Err(HostError::InvalidUiUrl(url.to_owned()));
+            return Err(HostError::InvalidUiUrl);
         }
         let cef = self.cef.as_ref().ok_or_else(|| {
             HostError::Native(
@@ -5157,7 +5079,7 @@ impl CefHost for NativeMacHost {
         url: &str,
     ) -> Result<ContentViewId, Self::Error> {
         if !crate::search::allowed_content_url(url) {
-            return Err(HostError::InvalidContentUrl(url.to_owned()));
+            return Err(HostError::InvalidContentUrl);
         }
 
         unsafe {
@@ -5169,6 +5091,14 @@ impl CefHost for NativeMacHost {
             msg_send_void_bool(root_view, selector("setAutoresizesSubviews:")?, YES);
             let frame = content_container_frame(root_view)?;
             let content_view = create_content_container(frame)?;
+            let backend = if self.cef.is_some() {
+                ContentBackend::Cef(
+                    content_view,
+                    CefRef(allocate_content_cef_client(profile_id, tab_id, generation)),
+                )
+            } else {
+                ContentBackend::WebKit(content_view)
+            };
             clip_content(content_view)?;
             msg_send_void_u64(
                 content_view,
@@ -5188,41 +5118,31 @@ impl CefHost for NativeMacHost {
                 msg_send_void_id(root_view, selector("addSubview:")?, content_view);
             }
 
-            let mut cef_client: Option<*mut cef_client_t> = None;
-            let backend = if let Some(cef) = self.cef.as_ref() {
+            if let (Some(cef), ContentBackend::Cef(_, client)) = (&self.cef, &backend) {
                 set_active_content_browser(std::ptr::null_mut());
-                let client = allocate_content_cef_client(profile_id, tab_id, generation);
                 let request_context = cef.request_context_for_profile(profile_id)?;
                 CREATING_TABS.with(|creating| creating.borrow_mut().insert(tab_id, generation));
                 if let Err(error) = cef.create_browser_in_view(
                     content_view,
                     url,
-                    client,
+                    client.0,
                     request_context,
                     frame.size.width,
                     frame.size.height,
                 ) {
                     CREATING_TABS.with(|creating| creating.borrow_mut().remove(&tab_id));
-                    free_content_cef_client(client);
                     return Err(error);
                 }
-                set_active_content_tab(Some(tab_id));
-                cef_client = Some(client);
-                ContentBackend::Cef(content_view)
             } else {
                 attach_wk_web_view(content_view, url)?;
-                set_active_content_tab(Some(tab_id));
-                ContentBackend::WebKit(content_view)
-            };
+            }
+            set_active_content_tab(Some(tab_id));
 
             self.next_content_view_id += 1;
             let view_id = ContentViewId(self.next_content_view_id);
             self.content_views.insert(view_id, backend);
             self.content_view_tabs.insert(view_id, tab_id);
             self.content_view_windows.insert(view_id, window_id);
-            if let Some(client) = cef_client {
-                self.cef_clients.insert(view_id, client);
-            }
             Ok(view_id)
         }
     }
@@ -5234,20 +5154,19 @@ impl CefHost for NativeMacHost {
         url: &str,
     ) -> Result<(), Self::Error> {
         if !crate::search::allowed_content_url(url) {
-            return Err(HostError::InvalidContentUrl(url.to_owned()));
+            return Err(HostError::InvalidContentUrl);
         }
 
         unsafe {
-            let content_backend = self.content_views.get(&view_id).copied().ok_or_else(|| {
+            let content_backend = self.content_views.get(&view_id).ok_or_else(|| {
                 HostError::Native(format!("content view not found: {}", view_id.0))
             })?;
             match content_backend {
                 ContentBackend::WebKit(view) => {
-                    attach_wk_web_view(view, url)?;
+                    attach_wk_web_view(*view, url)?;
                     set_active_content_tab(Some(tab_id));
                 }
-                ContentBackend::Cef(view) => {
-                    let _ = view;
+                ContentBackend::Cef(..) => {
                     let browser = self.browser_for_content_view(view_id)?;
                     let get_frame = (*browser).get_main_frame.ok_or_else(|| {
                         HostError::Native("CEF get_main_frame callback unavailable".to_owned())
@@ -5256,7 +5175,7 @@ impl CefHost for NativeMacHost {
                     if frame.is_null() {
                         return Err(HostError::Native("CEF main frame unavailable".to_owned()));
                     }
-                    let _frame_ref = CefReturnedRef(frame.cast());
+                    let _frame_ref = CefRef(frame);
                     let load_url = (*frame).load_url.ok_or_else(|| {
                         HostError::Native("CEF frame load_url callback unavailable".to_owned())
                     })?;
@@ -5274,13 +5193,11 @@ impl CefHost for NativeMacHost {
         view_id: ContentViewId,
         visible: bool,
     ) -> Result<(), Self::Error> {
-        let content_backend =
-            self.content_views.get(&view_id).copied().ok_or_else(|| {
-                HostError::Native(format!("content view not found: {}", view_id.0))
-            })?;
-        let container = match content_backend {
-            ContentBackend::WebKit(view) | ContentBackend::Cef(view) => view,
-        };
+        let content_backend = self
+            .content_views
+            .get(&view_id)
+            .ok_or_else(|| HostError::Native(format!("content view not found: {}", view_id.0)))?;
+        let container = content_backend.container();
 
         unsafe {
             msg_send_void_bool(
@@ -5301,7 +5218,10 @@ impl CefHost for NativeMacHost {
     ) -> Result<(), Self::Error> {
         let ids = [primary, secondary.filter(|_| split_enabled)];
         let tabs = ids.map(|id| id.and_then(|id| self.content_view_tabs.get(&id).copied()));
-        VISIBLE_TABS.with(|visible| visible.set(tabs));
+        let previous = VISIBLE_TABS.with(|visible| visible.replace(tabs));
+        if previous[0] != tabs[0] && previous[0].is_some() {
+            unsafe { focus_browser(ui_shell_browser()) };
+        }
         set_active_content_tab(tabs[0]);
         set_active_content_browser(tabs[0].map(browser_for_tab).unwrap_or(std::ptr::null_mut()));
         let Some(id) = primary.or(secondary) else {
@@ -5324,10 +5244,11 @@ impl CefHost for NativeMacHost {
                 let Some(id) = id else {
                     continue;
                 };
-                let container = match self.content_views.get(&id).copied() {
-                    Some(ContentBackend::WebKit(view) | ContentBackend::Cef(view)) => view,
-                    None => return Err(HostError::Native("missing content pane".into())),
-                };
+                let container = self
+                    .content_views
+                    .get(&id)
+                    .ok_or_else(|| HostError::Native("missing content pane".into()))?
+                    .container();
                 let mut frame = full;
                 if split_enabled {
                     if index == 0 {
@@ -5397,10 +5318,16 @@ impl CefHost for NativeMacHost {
         view_id: ContentViewId,
         muted: bool,
     ) -> Result<(), Self::Error> {
-        if let Some(&client) = self.cef_clients.get(&view_id) {
+        if let Some(client) = self
+            .content_views
+            .get(&view_id)
+            .and_then(ContentBackend::client)
+        {
             unsafe {
-                let client = &*(client as *const SwitchboardContentClient);
-                let handler = &*(client.life_span_handler as *const SwitchboardLifeSpanHandler);
+                let handler = &*client
+                    .life_span_handler
+                    .0
+                    .cast::<SwitchboardLifeSpanHandler>();
                 handler.muted.store(muted, Ordering::Release);
                 set_browser_muted(browser_for_tab(client.tab_id), muted);
             }
@@ -5456,7 +5383,7 @@ impl CefHost for NativeMacHost {
                     "CEF UI main frame unavailable".to_owned(),
                 ));
             }
-            let _frame_ref = CefReturnedRef(frame.cast());
+            let _frame_ref = CefRef(frame);
             let execute = (*frame).execute_java_script.ok_or_else(|| {
                 HostError::Native("CEF execute_java_script unavailable".to_owned())
             })?;
@@ -5502,7 +5429,7 @@ impl CefHost for NativeMacHost {
                 ));
             }
 
-            let _host_ref = CefReturnedRef(browser_host.cast());
+            let _host_ref = CefRef(browser_host);
             let has_dev_tools = (*browser_host).has_dev_tools.ok_or_else(|| {
                 HostError::Native("CEF has_dev_tools callback unavailable".to_owned())
             })?;
@@ -5528,16 +5455,16 @@ impl CefHost for NativeMacHost {
     }
 
     fn clear_content_view(&mut self, view_id: ContentViewId) -> Result<(), Self::Error> {
-        let content_backend =
-            self.content_views.get(&view_id).copied().ok_or_else(|| {
-                HostError::Native(format!("content view not found: {}", view_id.0))
-            })?;
+        let content_backend = self
+            .content_views
+            .get(&view_id)
+            .ok_or_else(|| HostError::Native(format!("content view not found: {}", view_id.0)))?;
         unsafe {
             match content_backend {
                 ContentBackend::WebKit(view) => {
-                    attach_wk_web_view(view, "about:blank")?;
+                    attach_wk_web_view(*view, "about:blank")?;
                 }
-                ContentBackend::Cef(_) => {
+                ContentBackend::Cef(..) => {
                     let browser = self.browser_for_content_view(view_id)?;
                     let get_main_frame = (*browser).get_main_frame.ok_or_else(|| {
                         HostError::Native("CEF browser get_main_frame unavailable".to_owned())
@@ -5548,7 +5475,7 @@ impl CefHost for NativeMacHost {
                             "CEF browser main frame unavailable".to_owned(),
                         ));
                     }
-                    let _frame_ref = CefReturnedRef(frame.cast());
+                    let _frame_ref = CefRef(frame);
                     let load_url = (*frame).load_url.ok_or_else(|| {
                         HostError::Native("CEF frame load_url unavailable".to_owned())
                     })?;
@@ -5561,38 +5488,47 @@ impl CefHost for NativeMacHost {
     }
 
     fn destroy_content_view(&mut self, view_id: ContentViewId) -> Result<(), Self::Error> {
-        if let Some(&client) = self.cef_clients.get(&view_id) {
-            unsafe {
-                let client = &*(client as *const SwitchboardContentClient);
-                let handler = &*(client.life_span_handler as *const SwitchboardLifeSpanHandler);
-                handler.close_requested.store(true, Ordering::Release);
-                request_cef_browser_close(browser_for_tab(client.tab_id));
-            }
-        }
-        let content_backend = self
+        let view = self
             .content_views
             .remove(&view_id)
             .ok_or_else(|| HostError::Native(format!("content view not found: {}", view_id.0)))?;
-        let container = match content_backend {
-            ContentBackend::WebKit(container) | ContentBackend::Cef(container) => container,
-        };
         self.content_view_windows.remove(&view_id);
         self.content_view_tabs.remove(&view_id);
 
         unsafe {
-            remove_all_subviews(container)?;
+            // Detach immediately, but keep the host reference while CEF is
+            // creating or closing the browser. No release relies on a timer.
+            let container = view.container();
             msg_send_void(container, selector("removeFromSuperview")?);
+            if let Some(client) = view.client() {
+                let handler = &*client
+                    .life_span_handler
+                    .0
+                    .cast::<SwitchboardLifeSpanHandler>();
+                let key = (client.tab_id, client.generation);
+                handler.close_requested.store(true, Ordering::Release);
+                if !handler.before_close_seen.load(Ordering::Acquire) {
+                    self.closing_views.insert(key, view);
+                    // Closing can synchronously release the view. Do not
+                    // touch its container after handing it back to CEF.
+                    request_cef_browser_close(browser_for_tab(key.0));
+                }
+            }
         }
-
-        if let Some(client) = self.cef_clients.remove(&view_id) {
-            // CEF may still dispatch late callbacks while the browser tears down.
-            // Defer freeing until full CEF shutdown to avoid use-after-free crashes.
-            self.retired_cef_clients.push(client);
-        }
-
         set_active_content_tab(None);
         set_active_content_browser(std::ptr::null_mut());
         Ok(())
+    }
+
+    fn content_browser_closed(&mut self, tab_id: TabId, generation: u64) {
+        self.closing_views.remove(&(tab_id, generation));
+        if env_flag(ENV_CEF_VERBOSE_ERRORS) {
+            eprintln!(
+                "switchboard-app: closed tab={} generation={generation} pending_closes={}",
+                tab_id.0,
+                self.closing_views.len()
+            );
+        }
     }
 
     fn has_live_content_browser(&self, tab_id: TabId) -> bool {
@@ -5612,18 +5548,9 @@ impl CefHost for NativeMacHost {
                     .ok_or_else(|| HostError::Native("CEF runtime unavailable".to_owned()))?;
                 CEF_CLOSE_ALL_REQUESTED.store(false, Ordering::Release);
                 cef.run_message_loop();
-                let ui_client = cef.ui_client();
-                // Allow all CEF threads to finish before releasing the
-                // host's final ownership of callbacks and their handlers.
                 cef.shutdown();
-                for client in self.cef_clients.values().copied() {
-                    free_content_cef_client(client);
-                }
-                for client in self.retired_cef_clients.drain(..) {
-                    free_content_cef_client(client);
-                }
-                self.cef_clients.clear();
-                free_ui_cef_client(ui_client);
+                self.content_views.clear();
+                self.closing_views.clear();
                 self.cef = None;
                 set_active_content_tab(None);
                 set_active_content_browser(std::ptr::null_mut());
@@ -5779,7 +5706,7 @@ unsafe fn load_url_in_web_view(web_view: ObjcId, url: &str) -> Result<(), HostEr
     let nsurl_class = objc_class("NSURL")?;
     let nsurl = msg_send_id_id(nsurl_class, selector("URLWithString:")?, url_string);
     if nsurl == NIL {
-        return Err(HostError::Native(format!("failed to parse URL: {url}")));
+        return Err(HostError::Native("failed to parse URL".to_owned()));
     }
 
     let request_class = objc_class("NSURLRequest")?;

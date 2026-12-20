@@ -248,8 +248,13 @@ pub struct cef_find_handler_t {
 
 #[repr(C)]
 pub struct cef_focus_handler_t {
-    pub _private: [u8; 0],
+    pub base: cef_base_ref_counted_t,
+    pub on_take_focus: Option<unsafe extern "C" fn(*mut Self, *mut cef_browser_t, c_int)>,
+    pub on_set_focus: Option<unsafe extern "C" fn(*mut Self, *mut cef_browser_t, c_int) -> c_int>,
+    pub on_got_focus: Option<unsafe extern "C" fn(*mut Self, *mut cef_browser_t)>,
 }
+
+pub const FOCUS_SOURCE_SYSTEM: c_int = 1;
 
 #[repr(C)]
 pub struct cef_frame_handler_t {
@@ -315,27 +320,27 @@ pub struct cef_popup_features_t {
     pub _private: [u8; 0],
 }
 
+pub type cef_before_popup_fn = unsafe extern "C" fn(
+    self_: *mut cef_life_span_handler_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    popup_id: c_int,
+    target_url: *const cef_string_t,
+    target_frame_name: *const cef_string_t,
+    target_disposition: cef_window_open_disposition_t,
+    user_gesture: c_int,
+    popup_features: *const cef_popup_features_t,
+    window_info: *mut cef_window_info_t,
+    client: *mut *mut cef_client_t,
+    settings: *mut cef_browser_settings_t,
+    extra_info: *mut *mut cef_dictionary_value_t,
+    no_javascript_access: *mut c_int,
+) -> c_int;
+
 #[repr(C)]
 pub struct cef_life_span_handler_t {
     pub base: cef_base_ref_counted_t,
-    pub on_before_popup: Option<
-        unsafe extern "C" fn(
-            self_: *mut cef_life_span_handler_t,
-            browser: *mut cef_browser_t,
-            frame: *mut cef_frame_t,
-            popup_id: c_int,
-            target_url: *const cef_string_t,
-            target_frame_name: *const cef_string_t,
-            target_disposition: cef_window_open_disposition_t,
-            user_gesture: c_int,
-            popup_features: *const cef_popup_features_t,
-            window_info: *mut cef_window_info_t,
-            client: *mut *mut cef_client_t,
-            settings: *mut cef_browser_settings_t,
-            extra_info: *mut *mut cef_dictionary_value_t,
-            no_javascript_access: *mut c_int,
-        ) -> c_int,
-    >,
+    pub on_before_popup: Option<cef_before_popup_fn>,
     pub on_before_popup_aborted: Option<
         unsafe extern "C" fn(
             self_: *mut cef_life_span_handler_t,

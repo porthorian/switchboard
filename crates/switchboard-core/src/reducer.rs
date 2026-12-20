@@ -207,10 +207,10 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
                 return Err(ReduceError::InvalidWorkspace);
             }
             let id = if let Some(id) = workspace_id {
-                if !state
+                if state
                     .workspaces
                     .get(&id)
-                    .is_some_and(|ws| ws.profile_id == profile_id)
+                    .is_none_or(|ws| ws.profile_id != profile_id)
                 {
                     return Err(ReduceError::InvalidWorkspace);
                 }
@@ -1712,20 +1712,20 @@ fn enforce_lifecycle_policy(state: &mut BrowserState, ops: &mut Vec<PatchOp>) {
         .and_then(|workspace| workspace.primary_tab_id);
 
     for tab in state.tabs.values_mut() {
-        let desired = if !tab.status.is_open() {
-            TabRuntimeState::Discarded
-        } else if Some(tab.profile_id) != active_profile {
+        let desired = if !tab.status.is_open() || Some(tab.profile_id) != active_profile {
             TabRuntimeState::Discarded
         } else if Some(tab.id) == primary {
             match tab.runtime_state {
-                TabRuntimeState::Discarded => TabRuntimeState::Restoring,
-                TabRuntimeState::Restoring => TabRuntimeState::Restoring,
+                TabRuntimeState::Discarded | TabRuntimeState::Restoring => {
+                    TabRuntimeState::Restoring
+                }
                 _ => TabRuntimeState::Active,
             }
         } else if Some(tab.id) == secondary {
             match tab.runtime_state {
-                TabRuntimeState::Discarded => TabRuntimeState::Restoring,
-                TabRuntimeState::Restoring => TabRuntimeState::Restoring,
+                TabRuntimeState::Discarded | TabRuntimeState::Restoring => {
+                    TabRuntimeState::Restoring
+                }
                 _ => TabRuntimeState::Secondary,
             }
         } else if warm.contains(&tab.id) {

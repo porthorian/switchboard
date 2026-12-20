@@ -6,20 +6,15 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ProfileId, TabId, WorkspaceId};
 
 /// Runtime residency is derived after startup and is never persisted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TabRuntimeState {
     Active,
     Secondary,
     Warm,
+    #[default]
     Discarded,
     Restoring,
-}
-
-impl Default for TabRuntimeState {
-    fn default() -> Self {
-        Self::Discarded
-    }
 }
 
 impl TabRuntimeState {
@@ -38,9 +33,10 @@ pub struct RestorePosition {
     pub sibling_index: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TabStatus {
+    #[default]
     Open,
     Done {
         completed_at_ms: i64,
@@ -50,12 +46,6 @@ pub enum TabStatus {
         wake_at_ms: i64,
         restore: RestorePosition,
     },
-}
-
-impl Default for TabStatus {
-    fn default() -> Self {
-        Self::Open
-    }
 }
 
 impl TabStatus {

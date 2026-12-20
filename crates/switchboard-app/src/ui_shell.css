@@ -259,6 +259,7 @@ footer { grid-area: 4 / 1 / 5 / 3; gap: 1px; padding-left: 15px; }
 }
 #sidebar.drawer, #side-panel.drawer {
   z-index: 2;
+  max-height: 1600px;
   bottom: 8px;
   background: var(--surface);
   box-shadow: inset 0 0 0 1px var(--line);

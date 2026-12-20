@@ -285,7 +285,7 @@ function openSettings() {
         const [key, ...mods] = parts.reverse();
         if (new Set(mods).size !== mods.length) return 'Use each modifier only once.';
         const canonical = ['mod', 'ctrl', 'alt', 'shift'].filter(token => mods.includes(token)).concat(key).join('+');
-        if ((mods.includes('mod') && fixedShortcuts[canonical]) || ['mod+q','mod+c','mod+v','mod+x','mod+z','mod+a','mod+shift+z'].includes(canonical)) {
+        if (fixedShortcuts[canonical] || ['mod+q','mod+c','mod+v','mod+x','mod+z','mod+a','mod+shift+z'].includes(canonical)) {
           return 'That shortcut is reserved for a browser or editing command.';
         }
         if (bindings.has(canonical)) return 'Choose a different shortcut for each action.';
@@ -411,17 +411,6 @@ async function copyLink(url) {
     fieldNode.select();
   }
 }
-function stepPage(direction) {
-  if (!pageRows.length) return;
-  const index = pageRows.findIndex(row => row.id === primary()?.id);
-  const next = (index + direction + pageRows.length) % pageRows.length;
-  post('activate_tab', {tab_id: pageRows[next].id});
-}
-function stepWorkspace(direction) {
-  const ids = profile().workspace_order;
-  const index = ids.indexOf(workspace().id);
-  post('switch_workspace', {workspace_id: ids[(index + direction + ids.length) % ids.length]});
-}
 function actOnSelection() {
   if (!selected.size) return;
   const tab_ids = Array.from(selected);
@@ -459,7 +448,7 @@ function action(name, tab = primary(), anchor) {
     case 'snoozed': return openPicker('snoozed:');
     case 'tags': return openPicker('tag:');
     case 'mode': return setInsert(!insertMode);
-    case 'enter_insert_mode': return setInsert(true);
+    case 'enter_insert_mode': return setInsert(true, tab);
     case 'enter_browser_mode': return escapeShell();
     case 'focus': case 'toggle_focus': return setFocus(!focusMode && !!primary());
     case 'focus_navigation': return editAddress(tab);
@@ -479,10 +468,8 @@ function action(name, tab = primary(), anchor) {
     case 'find_previous': return find(true, true);
     case 'find_next': return find(false, true);
     case 'stop_find': return stopFind();
-    case 'next_tab': return stepPage(1);
-    case 'previous_tab': return stepPage(-1);
-    case 'next_workspace': return stepWorkspace(1);
-    case 'previous_workspace': return stepWorkspace(-1);
+    case 'next_tab': case 'previous_tab': return post('cycle_page', {backwards: name === 'previous_tab'});
+    case 'next_workspace': case 'previous_workspace': return post('cycle_workspace', {backwards: name === 'previous_workspace'});
     case 'new_workspace': return editWorkspace();
     case 'edit_workspace': return editWorkspace(workspace());
     case 'workspace_menu': return workspaceMenu($('workspace-title'));

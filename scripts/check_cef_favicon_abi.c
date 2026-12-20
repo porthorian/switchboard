@@ -5,6 +5,10 @@
 #include "include/capi/cef_request_capi.h"
 #include "include/capi/cef_request_handler_capi.h"
 #include "include/capi/cef_keyboard_handler_capi.h"
+#include "include/capi/cef_focus_handler_capi.h"
+_Static_assert(sizeof(cef_focus_handler_t) == 64, "focus handler ABI");
+_Static_assert(offsetof(cef_focus_handler_t, on_set_focus) == 48, "focus request ABI");
+_Static_assert(FOCUS_SOURCE_SYSTEM == 1, "system focus enum ABI");
 _Static_assert(sizeof(cef_key_event_t) == 40, "keyboard event ABI");
 _Static_assert(offsetof(cef_key_event_t, focus_on_editable_field) == 32, "editable focus ABI");
 _Static_assert(sizeof(cef_request_handler_t) == 128, "request handler ABI");

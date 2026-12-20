@@ -191,7 +191,7 @@ function scheduleWake() {
     const delay = Math.min(2147483647, Math.max(0, earliest - Date.now()));
     wakeTimer = setTimeout(() => {
       if (Date.now() < earliest) scheduleWake();
-      else post('wake_snoozed', { now_ms: Date.now() });
+      else post('wake_snoozed');
     }, delay);
   }
   needsTimer = false;
@@ -214,12 +214,13 @@ function notify(text) {
   clearTimeout(noticeTimer);
   noticeTimer = setTimeout(() => { box.hidden = true; }, 1800);
 }
-function setInsert(value) {
+function setInsert(value, tab = primary()) {
+  if (value && !tab) return;
   insertMode = value;
   $('mode').textContent = value ? 'Insert' : 'Browser';
   $('mode').classList.toggle('insert', value);
   $('mode').title = value ? 'Return to Browser mode  Esc' : 'Insert mode  I';
-  post('set_browser_mode', {active: !value});
+  post('set_browser_mode', {active: !value, tab_id: value ? tab.id : null});
 }
 // Reveal the trusted address bar when a focused page changes sites.
 let focusedSites;
@@ -378,6 +379,7 @@ function renderShell() {
   if (needsRows) buildPageRows();
   if (workspaceChanged) $('pages').scrollTop = scrollPositions.get(ws.id) || 0;
   if (changed && active) revealPage(active.id);
+  if (changed && (drawer || popupType)) placePopup();
   renderPages();
   const bindings = JSON.stringify(keyboardSettings());
   if (bindings !== bindingSignature) {
@@ -805,7 +807,7 @@ function showPopup(kind, title, anchor) {
   if (kind !== 'picker') picker = null;
 }
 function placePopup() {
-  if (!popupType && !drawer) {
+  if ((!popupType && !drawer) || !primary()) {
     if (overlaySignature) post('set_ui_overlay', {visible: false, bounds: null});
     overlaySignature = null;
     return;

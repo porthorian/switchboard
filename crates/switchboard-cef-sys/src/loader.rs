@@ -62,7 +62,11 @@ pub struct CefApi {
     pub cef_string_utf16_set: cef_string_utf16_set_fn,
     pub cef_string_utf16_clear: cef_string_utf16_clear_fn,
     pub cef_string_list_size: unsafe extern "C" fn(crate::raw::cef_string_list_t) -> usize,
-    pub cef_string_list_value: unsafe extern "C" fn(crate::raw::cef_string_list_t, usize, *mut crate::raw::cef_string_t) -> i32,
+    pub cef_string_list_value: unsafe extern "C" fn(
+        crate::raw::cef_string_list_t,
+        usize,
+        *mut crate::raw::cef_string_t,
+    ) -> i32,
     pub cef_string_userfree_utf16_free: unsafe extern "C" fn(crate::raw::cef_string_userfree_t),
 }
 
@@ -147,6 +151,11 @@ impl Drop for CefSandboxContext {
 }
 
 impl CefLibrary {
+    /// Loads CEF and resolves the API used by the native host.
+    ///
+    /// # Safety
+    /// The path must identify a trusted framework matching the pinned CEF ABI.
+    /// Keep the library alive until all CEF callbacks and references are released.
     pub unsafe fn open<P: AsRef<Path>>(path: P) -> Result<Self, CefLoadError> {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
@@ -176,7 +185,10 @@ impl CefLibrary {
             let api = CefApi {
                 cef_string_list_size: load_symbol(&load, "cef_string_list_size")?,
                 cef_string_list_value: load_symbol(&load, "cef_string_list_value")?,
-                cef_string_userfree_utf16_free: load_symbol(&load, "cef_string_userfree_utf16_free")?,
+                cef_string_userfree_utf16_free: load_symbol(
+                    &load,
+                    "cef_string_userfree_utf16_free",
+                )?,
                 cef_api_hash: load_symbol::<cef_api_hash_fn>(&load, "cef_api_hash")?,
                 cef_api_version: load_symbol::<cef_api_version_fn>(&load, "cef_api_version")?,
                 cef_execute_process: load_symbol::<cef_execute_process_fn>(
@@ -229,11 +241,17 @@ impl CefLibrary {
     }
 
     #[cfg(target_os = "macos")]
+    /// # Safety
+    /// On macOS the default framework path must satisfy the trust, ABI and
+    /// lifetime requirements of [Self::open].
     pub unsafe fn open_default_macos() -> Result<Self, CefLoadError> {
         Self::open("Chromium Embedded Framework.framework/Chromium Embedded Framework")
     }
 
     #[cfg(not(target_os = "macos"))]
+    /// # Safety
+    /// On macOS the default framework path must satisfy the trust, ABI and
+    /// lifetime requirements of [Self::open].
     pub unsafe fn open_default_macos() -> Result<Self, CefLoadError> {
         Err(CefLoadError::UnsupportedPlatform)
     }
