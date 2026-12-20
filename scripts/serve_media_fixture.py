@@ -8,8 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ADDRESS = ("127.0.0.1", 18765)
 HOST = "%s:%d" % ADDRESS
-DEFAULT_CLIP = (ROOT / "target/cef-media-145/chromium/src/media/test/data"
-                / "bear-1280x720-av_frag.mp4")
+MEDIA = ROOT / "target/cef-media-145/chromium/src/media/test/data"
 
 
 class MediaHandler(BaseHTTPRequestHandler):
@@ -52,19 +51,26 @@ class MediaHandler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("clip", type=Path, nargs="?", default=DEFAULT_CLIP,
-                        help="Fragmented H.264/AAC MP4 (defaults to the Chromium sample)")
-    parser.add_argument("--capabilities-only", action="store_true",
-                        help="Show the codec matrix without testing playback")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("clip", type=Path, nargs="?",
+                      help="Use a custom fragmented H.264/AAC MP4 for both checks")
+    mode.add_argument("--capabilities-only", action="store_true",
+                      help="Show the codec matrix without testing playback")
     args = parser.parse_args()
     fixture = ROOT / "docs/smoke-fixture/media.html"
     files = {"/media.html": ("text/html; charset=utf-8", fixture.read_bytes())}
-    if args.capabilities_only:
-        files["/clip.mp4"] = ("video/mp4", b"")
-    else:
-        if not args.clip.is_file() or not 0 < args.clip.stat().st_size <= 16 * 1024 * 1024:
-            parser.error(f"Expected a local clip up to 16 MiB at {args.clip}")
-        files["/clip.mp4"] = ("video/mp4", args.clip.read_bytes())
+    # Use the normal MP4 for file demuxing and the fragmented variant for MSE.
+    clips = {
+        "/file.mp4": args.clip or MEDIA / "bear-1280x720.mp4",
+        "/stream.mp4": args.clip or MEDIA / "bear-1280x720-av_frag.mp4",
+    }
+    for url, clip in clips.items():
+        if args.capabilities_only:
+            files[url] = ("video/mp4", b"")
+        elif not clip.is_file() or not 0 < clip.stat().st_size <= 16 * 1024 * 1024:
+            parser.error(f"Expected a local clip up to 16 MiB at {clip}")
+        else:
+            files[url] = ("video/mp4", clip.read_bytes())
 
     with ThreadingHTTPServer(ADDRESS, MediaHandler) as server:
         server.files = files

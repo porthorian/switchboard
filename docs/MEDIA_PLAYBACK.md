@@ -10,13 +10,13 @@ The isolated Switchboard Smoke app on macOS arm64 reported `probably` for VP9/Op
 
 ## 1. Compile the engine
 
-Use a native arm64 shell, full Xcode with the macOS SDK, Git, Python 3 and the normal Switchboard Rust toolchain. Allow several hours and a few hundred GB of free disk space for the initial checkout and build. See the [Chromium Mac build instructions for this revision](https://github.com/chromium/chromium/blob/26962b44c2d9a1f7ef8e24dd9e3c9151ea8bd463/docs/mac_build_instructions.md). Run these commands from the Switchboard repository root.
+Use a native arm64 shell, Apple’s macOS 26.2 SDK, Git, Python 3 and the normal Switchboard Rust toolchain. The build supports Apple’s standalone Command Line Tools 26.2 as well as Xcode with its Metal toolchain. Allow several hours and a few hundred GB of free disk space for the initial checkout and build. See the [Chromium Mac build instructions for this revision](https://github.com/chromium/chromium/blob/26962b44c2d9a1f7ef8e24dd9e3c9151ea8bd463/docs/mac_build_instructions.md). Run these commands from the Switchboard repository root.
 
 ```bash
 python3 scripts/build_media_cef.py build
 ```
 
-The build downloads the upstream sources and build tools under `target/cef-media-145`. Rerun the same command from the Switchboard root after a failed sync or interrupted compile. It reuses the checkout and incremental build outputs. A normal Switchboard bundle build never downloads sources.
+Run `python3 scripts/build_media_cef.py sync` to fetch the sources separately. The build downloads the upstream sources and build tools under `target/cef-media-145`. Rerun the same command from the Switchboard root after a failed sync or interrupted compile. It reuses the checkout and incremental build outputs. A normal Switchboard bundle build never downloads sources.
 
 | Input | Pin |
 | --- | --- |
@@ -29,6 +29,12 @@ The build downloads the upstream sources and build tools under `target/cef-media
 
 [Chromium's media documentation](https://www.chromium.org/audio-video/) explains what the codec settings control. The branding value selects the FFmpeg codec configuration. Switchboard retains its Alloy-style windows, Chromium sandbox and per-profile contexts.
 
+### Building without Xcode
+
+The [standalone-tools patch](../scripts/cef_mac_clt.patch) applies only to the downloaded source tree. Chromium reads the SDK location from `xcrun` and the compiler version from Apple's SwiftBuild metadata. The CEF test client uses the two compiled menu resources from the matching upstream arm64 client archive. The build checks SHA-256 for the archive and both menu files. Switchboard uses its own menus.
+
+ANGLE retains Metal acceleration. With standalone tools, it compiles its bundled Metal shader source when the device initializes. This can increase first-use latency. A full Xcode build compiles the shaders ahead of time. Neither path changes the browser sandbox or installs developer tools globally.
+
 ## 2. Test upstream cefclient
 
 In one terminal, start the loopback fixture. Leave it running until you finish the local tests.
@@ -37,7 +43,7 @@ In one terminal, start the loopback fixture. Leave it running until you finish t
 python3 scripts/serve_media_fixture.py
 ```
 
-The server reads Chromium's fragmented `bear-1280x720-av_frag.mp4` test clip. You can also supply the path to a small fragmented H.264/AAC-LC MP4 with at least two seconds of motion and sound. Use `--capabilities-only` to diagnose a stock install without a Chromium checkout. That mode skips decoding.
+The server uses Chromium’s `bear-1280x720.mp4` for ordinary playback and `bear-1280x720-av_frag.mp4` for MSE. You can also supply the path to a small fragmented H.264/AAC-LC MP4 with at least two seconds of motion and sound. Use `--capabilities-only` to diagnose a stock install without a Chromium checkout. That mode skips decoding.
 
 In another terminal, launch the upstream test app with a fresh cache.
 
@@ -49,7 +55,7 @@ CLIENT_ROOT="$(mktemp -d "$PWD/target/cefclient-smoke.XXXXXX")"
   --url=http://127.0.0.1:18765/media.html
 ```
 
-Click **Run again** if the player needs user activation. Require **Playback passed** and `"pass": true` in the server terminal. The page checks both `canPlayType` and `MediaSource.isTypeSupported` for VP9/Opus, AAC-LC, H.264 Baseline, Main, High and the combined MP4 type. It then plays the same bytes from a file and through a SourceBuffer in separate appends. Each path must present multiple advancing frames and produce non-silent decoded samples. The fixture routes the samples through zero gain to keep the speakers quiet.
+Click **Run again** if the player needs user activation. Require **Playback passed** and `"pass": true` in the server terminal. The page checks both `canPlayType` and `MediaSource.isTypeSupported` for VP9/Opus, AAC-LC, H.264 Baseline, Main, High and the combined MP4 type. It then plays an MP4 file and feeds the fragmented stream into a SourceBuffer in separate appends. Each path must present multiple advancing frames and produce non-silent decoded samples. The fixture routes the samples through zero gain to keep the speakers quiet.
 
 Quit cefclient. If either decode test failed, investigate the build before selecting it for Switchboard.
 

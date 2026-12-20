@@ -1,0 +1,100 @@
+diff --git a/build/config/apple/sdk_info.py b/build/config/apple/sdk_info.py
+--- a/build/config/apple/sdk_info.py
++++ b/build/config/apple/sdk_info.py
+@@ -58,7 +58,21 @@
+     settings['xcode_build'] = version_plist['ProductBuildVersion']
+     return
+
++  # Apple's standalone tools ship SwiftBuild metadata, but no xcodebuild.
++  dev = subprocess.check_output(['xcode-select', '-p'], text=True).strip()
++  if dev.endswith('/CommandLineTools'):
++    info = os.path.join(dev, 'usr/lib/swift/pm/SwiftBuild.framework',
++                        'Versions/A/Resources/Info.plist')
++    with open(info, 'rb') as f:
++      tools = plistlib.load(f)
++    version = tools['DTXcode']
++    settings['xcode_version'] = version
++    settings['xcode_version_int'] = int(version)
++    settings['xcode_version_verbatim'] = f'{int(version[:2])}.{version[2]}.{version[3]}'
++    settings['xcode_build'] = tools['DTXcodeBuild']
++    return
++
+   lines = subprocess.check_output(['xcodebuild',
+                                    '-version']).decode('UTF-8').splitlines()
+   version_verbatim = lines[0].split()[-1]
+   settings['xcode_version'] = FormatVersion(version_verbatim)
+@@ -82,8 +96,14 @@
+       ['xcrun', '-sdk', platform,
+        '--show-sdk-version']).decode('UTF-8').strip()
++  dev = subprocess.check_output(['xcode-select', '-p'], text=True).strip()
++  if dev.endswith('/CommandLineTools') and platform == 'macosx':
++    settings['sdk_platform_path'] = settings['toolchains_path'] = dev
++    settings['sdk_build'] = subprocess.check_output(
++        ['xcrun', '-sdk', platform, '--show-sdk-build-version'], text=True).strip()
++    return
+   settings['sdk_platform_path'] = subprocess.check_output(
+       ['xcrun', '-sdk', platform,
+        '--show-sdk-platform-path']).decode('UTF-8').strip()
+   settings['sdk_build'] = subprocess.check_output(
+       ['xcrun', '-sdk', platform,
+        '--show-sdk-build-version']).decode('UTF-8').strip()
+diff --git a/build/mac/find_sdk.py b/build/mac/find_sdk.py
+--- a/build/mac/find_sdk.py
++++ b/build/mac/find_sdk.py
+@@ -69,7 +69,22 @@
+     print(err, file=sys.stderr)
+     raise Exception('Error %d running xcode-select' % job.returncode)
+   dev_dir = out.decode('UTF-8').rstrip()
++  if dev_dir.endswith('/CommandLineTools'):
++    def sdk_value(option):
++      return subprocess.check_output(['xcrun', '--sdk', 'macosx', option],
++                                     text=True).strip()
++    version = sdk_value('--show-sdk-version')
++    if parse_version(version) < parse_version(min_sdk_version):
++      raise SdkError('macOS SDK is too old: ' + version)
++    if options.print_sdk_path:
++      print(os.path.realpath(sdk_value('--show-sdk-path')))
++    if options.print_bin_path:
++      print(os.path.join(dev_dir, 'usr/bin/'))
++    if options.print_sdk_build:
++      print(sdk_value('--show-sdk-build-version'))
++    print(version)
++    return
+   sdk_dir = os.path.join(
+       dev_dir, 'Platforms/MacOSX.platform/Developer/SDKs')
+
+   if not os.path.isdir(sdk_dir):
+diff --git a/cef/BUILD.gn b/cef/BUILD.gn
+--- a/cef/BUILD.gn
++++ b/cef/BUILD.gn
+@@ -2097,11 +2097,11 @@
+   }
+
+-  mac_xib_bundle_data("cefclient_xibs") {
+-    sources = [
+-      "tests/cefclient/mac/English.lproj/MainMenu.xib",
+-    ]
+-
+-    output_path = "{{bundle_resources_dir}}/English.lproj"
++  bundle_data("cefclient_xibs") {
++    sources = [
++      "tests/cefclient/mac/English.lproj/MainMenu.nib/keyedobjects.nib",
++      "tests/cefclient/mac/English.lproj/MainMenu.nib/keyedobjects-101300.nib",
++    ]
++    outputs = [ "{{bundle_resources_dir}}/English.lproj/MainMenu.nib/{{source_file_part}}" ]
+   }
+
+   cef_app("cefclient") {
+diff --git a/third_party/angle/src/libANGLE/renderer/metal/metal_backend.gni b/third_party/angle/src/libANGLE/renderer/metal/metal_backend.gni
+--- a/third_party/angle/src/libANGLE/renderer/metal/metal_backend.gni
++++ b/third_party/angle/src/libANGLE/renderer/metal/metal_backend.gni
+@@ -91,7 +91,7 @@
+ # Building internal shaders for iOS is not supported. The Chromium Mac SDK does not have all the required files.
+ # This is also an issue when cross-compiling for mac.
+-metal_internal_shader_compilation_supported =
+-    angle_has_build && !is_ios && target_os == host_os
++# The standalone SDK uses ANGLE's bundled Metal source at initialization.
++metal_internal_shader_compilation_supported = false
+
+ metal_internal_shaders_header =
+     "$root_gen_dir/angle/mtl_internal_shaders_metallib.h"

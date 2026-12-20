@@ -8,8 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "target/cef-media-145"
@@ -73,8 +75,6 @@ def prepare_environment():
         raise ValueError("Use a native arm64 macOS shell")
     if any(c.isspace() for c in str(WORK)):
         raise ValueError("Chromium requires a checkout path without whitespace")
-    run(ROOT, "xcodebuild", "-version")
-    run(ROOT, "xcrun", "--sdk", "macosx", "--show-sdk-version")
     home = WORK / "home"
     home.mkdir(parents=True, exist_ok=True)
     # Keep gclient's Git preferences, package caches and tools in this checkout.
@@ -84,12 +84,14 @@ def prepare_environment():
         DEPOT_TOOLS_UPDATE="0", DEPOT_TOOLS_METRICS="0", DEPOT_TOOLS_COLLECT_METRICS="0",
         GN_DEFINES=GN_DEFINES, GN_OUT_CONFIGS=CONFIG,
     )
-    os.environ.pop("DEPOT_TOOLS_REPORT_BUILD", None)
-    os.environ.pop("GN_ARGUMENTS", None)
+    for name in ("DEPOT_TOOLS_REPORT_BUILD", "FORCE_MAC_TOOLCHAIN", "GN_ARGUMENTS"):
+        os.environ.pop(name, None)
 
 
-def build():
+def sync():
     checkout(DEPOT, DEPOT_URL, DEPOT_COMMIT)
+    if not (DEPOT / "python3_bin_reldir.txt").is_file():
+        run(DEPOT, str(DEPOT / "ensure_bootstrap"))
     SRC.parent.mkdir(exist_ok=True)
     checkout(SRC, CHROMIUM_URL, CHROMIUM_COMMIT)
     checkout(CEF, CEF_URL, CEF_COMMIT, full_history=True)
@@ -103,12 +105,74 @@ def build():
         run(SRC.parent, "gclient", "sync", "--no-history", "--nohooks",
             "--revision", "src@" + CHROMIUM_COMMIT)
         check_checkout(SRC, CHROMIUM_URL, CHROMIUM_COMMIT)
-        run(SRC.parent, "gclient", "runhooks")
+        (WORK / "hooks-complete").unlink(missing_ok=True)
         marker.write_text(revisions)
+
+
+def prepare_client_menu():
+    # ibtool is exclusive to Xcode. Reuse only the two compiled menu resources
+    # from the upstream client built at the exact same CEF revision.
+    menu = CEF / "tests/cefclient/mac/English.lproj/MainMenu.nib"
+    resources = {
+        "keyedobjects.nib": "9ba2cea5e5b48083b063a7ebf097425a0cf789eeb5647236fd78443370665e3b",
+        "keyedobjects-101300.nib": "5c28462282dab2d3298baf52eb31ebb1c205acf231a504023fdbbb075b9ee0bf",
+    }
+    if all((menu / name).is_file() and sha256(menu / name) == checksum
+           for name, checksum in resources.items()):
+        return
+    client = f"cef_binary_{CEF_VERSION}_macosarm64_client"
+    archive = WORK / "cefclient.tar.bz2"
+    expected = "90f3c8b589ee731ca85e963128138e51634d438ef94af0868401f14fbd1f61e5"
+    if not archive.is_file() or sha256(archive) != expected:
+        url = "https://cef-builds.spotifycdn.com/" + quote(client) + ".tar.bz2"
+        with tempfile.TemporaryDirectory(dir=WORK) as stage:
+            download = Path(stage) / archive.name
+            run(WORK, "curl", "--fail", "--location", "--proto", "=https",
+                "--proto-redir", "=https", "--retry", "3", "--output", download, url)
+            if sha256(download) != expected:
+                raise ValueError("Unexpected upstream client archive")
+            download.replace(archive)
+    prefix = client + "/Release/cefclient.app/Contents/Resources/English.lproj/MainMenu.nib/"
+    menu.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(archive, "r|bz2") as source:
+        for member in source:
+            name = Path(member.name).name
+            if name in resources and member.name == prefix + name and member.isfile():
+                data = source.extractfile(member).read()
+                if hashlib.sha256(data).hexdigest() != resources.pop(name):
+                    raise ValueError(f"Invalid menu resource {name}")
+                (menu / name).write_bytes(data)
+    if resources:
+        raise ValueError("Client archive is missing menu resources")
+
+
+def prepare_mac_tools():
+    run(ROOT, "xcrun", "--sdk", "macosx", "--show-sdk-version")
+    patch = ROOT / "scripts/cef_mac_clt.patch"
+    applied = subprocess.run(["git", "apply", "--reverse", "--check", patch],
+                             cwd=SRC, stderr=subprocess.DEVNULL).returncode == 0
+    if output(ROOT, "xcode-select", "-p").endswith("/CommandLineTools"):
+        prepare_client_menu()
+        if not applied:
+            run(SRC, "git", "apply", patch)
+    else:
+        run(ROOT, "xcodebuild", "-version")
+        run(ROOT, "xcrun", "--find", "ibtool")
+        if applied:
+            run(SRC, "git", "apply", "--reverse", patch)
+
+
+def build():
+    sync()
+    prepare_mac_tools()
+    os.environ["PATH"] = f"{DEPOT / 'python-bin'}:{os.environ['PATH']}"
+    if not (WORK / "hooks-complete").exists():
+        run(SRC.parent, "gclient", "runhooks")
+        (WORK / "hooks-complete").touch()
     run(CEF, "python3", "tools/gclient_hook.py")
     check_args(OUT / "args.gn")
     run(SRC, "autoninja", "-C", "out/" + CONFIG, "cefclient")
-    print("Test this build with the loopback media fixture before packaging:")
+    print("Test this build with the loopback media fixture before packaging.")
     print(OUT / "cefclient.app")
 
 
@@ -153,6 +217,14 @@ def check_dist(dist):
             raise ValueError(f"Expected an arm64 build of {item}")
 
 
+def sha256(path):
+    result = hashlib.sha256()
+    with path.open("rb") as source:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
 def digest(directory):
     """Hash sorted file names and contents, including resources and build args."""
     result = hashlib.sha256()
@@ -163,12 +235,8 @@ def digest(directory):
             continue
         if not path.is_file():
             raise ValueError(f"Unexpected file type {path}")
-        file_hash = hashlib.sha256()
-        with path.open("rb") as source:
-            for block in iter(lambda: source.read(1024 * 1024), b""):
-                file_hash.update(block)
         name = path.relative_to(directory).as_posix()
-        result.update(f"{file_hash.hexdigest()}  {name}\n".encode())
+        result.update(f"{sha256(path)}  {name}\n".encode())
     return result.hexdigest()
 
 
@@ -195,7 +263,8 @@ def package():
     SDK.mkdir(exist_ok=True)
     # Only change the selected SDK after make_distrib and validation succeed.
     with tempfile.TemporaryDirectory(dir=SDK) as stage:
-        run(CEF / "tools", "python3", "make_distrib.py", "--output-dir=" + stage,
+        run(CEF / "tools", str(DEPOT / "python-bin/python3"), "make_distrib.py",
+            "--output-dir=" + stage,
             "--distrib-subdir=media", "--ninja-build", "--arm64-build", "--minimal",
             "--allow-partial", "--no-symbols", "--no-archive")
         dist = Path(stage) / "media_minimal"
@@ -215,13 +284,16 @@ def package():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["build", "package", "check"],
-                        help="Compile cefclient, package a tested build, or verify the selected SDK")
+    parser.add_argument("action", choices=["sync", "build", "package", "check"],
+                        help="Fetch sources, compile cefclient, package a tested build, or verify the SDK")
     action = parser.parse_args().action
     if action == "check":
         print(verified_sdk())
         return
     prepare_environment()
+    if action == "sync":
+        sync()
+        return
     if action == "build":
         build()
     else:

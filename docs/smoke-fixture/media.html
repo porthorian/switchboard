@@ -49,7 +49,7 @@
     return {label, file, stream};
   });
 
-  // Use the same bytes for both tests. Append the init segment and each
+  // Append the init segment and each
   // fragment separately so that a passing file decoder alone cannot pass MSE.
   function fragments(data) {
     const view = new DataView(data);
@@ -150,7 +150,7 @@
     for (const id of ['file', 'stream']) document.getElementById(id).textContent = '';
     try {
       void context.resume();
-      const response = await fetch('/clip.mp4');
+      const response = await fetch('/file.mp4');
       if (response.status === 204) {
         statusLine.textContent = advertised
           ? 'All types advertised. Decode checks skipped.'
@@ -160,12 +160,13 @@
       }
       if (!response.ok) throw Error('Start the media fixture server with an MP4.');
       video.hidden = false;
-      const data = await response.arrayBuffer();
       results.pass = advertised;
       for (const [id, label] of [['file', 'MP4'], ['stream', 'Media Source']]) {
         const line = document.getElementById(id);
         try {
-          results[id] = await play(data, analyser, id === 'stream');
+          const clip = id === 'file' ? response : await fetch('/stream.mp4');
+          if (!clip.ok) throw Error('Missing local MP4');
+          results[id] = await play(await clip.arrayBuffer(), analyser, id === 'stream');
           line.className = 'pass';
         } catch (error) {
           results.pass = false;
