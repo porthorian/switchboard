@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Switchboard media check</title>
+<style>
+  :root { color-scheme: dark; font: 15px system-ui; background: #17181c; color: #ededf1; }
+  body { max-width: 40rem; padding: 1rem; margin: 2vh auto; }
+  h1 { font-size: 1.45rem; letter-spacing: -.025em; }
+  table { width: 100%; text-align: left; border-collapse: collapse; }
+  th, td { padding: .5rem .3rem; border-bottom: 1px solid #373840; }
+  button { font: inherit; padding: 5px 12px; }
+  video:not([hidden]) { display: block; width: 100%; height: min(26vh, 220px); background: #101014; }
+  .pass { color: #75e9bd; }
+  .fail { color: #fda59e; }
+</style>
+<h1>Media playback</h1>
+<table>
+  <thead><tr><th>Codec</th><th>HTML video</th><th>Media Source</th></tr></thead>
+  <tbody></tbody>
+</table>
+<p><button>Run again</button> <span role="status"></span></p>
+<video playsinline hidden></video>
+<p id="file"></p>
+<p id="stream"></p>
+<script>
+  const button = document.querySelector('button');
+  const video = document.querySelector('video');
+  const statusLine = document.querySelector('[role=status]');
+  const types = [
+    ['VP9 + Opus (control)', 'video/webm; codecs="vp9,opus"'],
+    ['AAC-LC', 'audio/mp4; codecs="mp4a.40.2"'],
+    ['H.264 Baseline', 'video/mp4; codecs="avc1.42E01E"'],
+    ['H.264 Main', 'video/mp4; codecs="avc1.4D401F"'],
+    ['H.264 High', 'video/mp4; codecs="avc1.640028"'],
+    ['H.264 + AAC-LC', 'video/mp4; codecs="avc1.64001F,mp4a.40.2"']
+  ];
+
+  const supported = types.map(([label, type]) => {
+    const row = document.querySelector('tbody').insertRow();
+    row.insertCell().textContent = label;
+    const file = video.canPlayType(type) || 'no';
+    const stream = window.MediaSource?.isTypeSupported(type) ? 'yes' : 'no';
+    for (const result of [file, stream]) {
+      const cell = row.insertCell();
+      cell.textContent = result;
+      cell.className = result === 'no' ? 'fail' : 'pass';
+    }
+    return {label, file, stream};
+  });
+
+  // Use the same bytes for both tests. Append the init segment and each
+  // fragment separately so that a passing file decoder alone cannot pass MSE.
+  function fragments(data) {
+    const view = new DataView(data);
+    const offsets = [0];
+    let codec;
+    for (let i = 0; i < data.byteLength;) {
+      const size = view.getUint32(i);
+      const type = view.getUint32(i + 4);
+      if (size < 8 || i + size > data.byteLength) throw Error('Bad MP4 box');
+      if (type === 0x6d6f6f66) offsets.push(i); // moof
+      if (type === 0x6d6f6f76) { // moov
+        for (let j = i + 8; j + 8 <= i + size; j++) {
+          if (view.getUint32(j) === 0x61766343) { // avcC
+            codec = (view.getUint32(j + 4) & 0xffffff).toString(16).padStart(6, '0');
+            break;
+          }
+        }
+      }
+      i += size;
+    }
+    if (!codec || offsets.length < 2) throw Error('Expected fragmented AVC video');
+    const type = 'video/mp4; codecs="avc1.' + codec + ',mp4a.40.2"';
+    return {type, chunks: offsets.map((start, i) => new Uint8Array(
+      data, start, (offsets[i + 1] ?? data.byteLength) - start))};
+  }
+
+  function play(data, analyser, streaming) {
+    const samples = new Float32Array(analyser.fftSize);
+    const source = streaming ? new MediaSource() : new Blob([data], {type: 'video/mp4'});
+    const url = URL.createObjectURL(source);
+    let timer, frame;
+    const controller = new AbortController();
+    const options = {signal: controller.signal};
+    return new Promise((resolve, reject) => {
+      let audio = false;
+      let frames = 0;
+      let firstTime;
+      function measure(_, metadata) {
+        frames++;
+        firstTime ??= metadata.mediaTime;
+        const elapsed = metadata.mediaTime - firstTime;
+        if (!audio && elapsed > 0.1) {
+          analyser.getFloatTimeDomainData(samples);
+          audio = samples.some(value => Math.abs(value) > 0.0001);
+        }
+        if (audio && frames >= 4 && elapsed >= 1) {
+          resolve(frames + ' frames and decoded audio');
+        } else {
+          frame = video.requestVideoFrameCallback(measure);
+        }
+      }
+      video.addEventListener('error', () => reject(Error(video.error.message)), options);
+      video.addEventListener('ended', () => reject(Error('Missing frames or audio')), options);
+      timer = setTimeout(() => reject(Error('Playback timed out')), 12000);
+      if (streaming) {
+        const {type, chunks} = fragments(data);
+        source.addEventListener('sourceopen', () => {
+          try {
+            const buffer = source.addSourceBuffer(type);
+            buffer.addEventListener('error', () => reject(Error('Segment rejected')), options);
+            function append() {
+              try {
+                if (chunks.length) buffer.appendBuffer(chunks.shift());
+                else source.endOfStream();
+              } catch (error) { reject(error); }
+            }
+            buffer.addEventListener('updateend', append, options);
+            append();
+          } catch (error) { reject(error); }
+        }, {...options, once: true});
+      }
+      video.src = url;
+      frame = video.requestVideoFrameCallback(measure);
+      video.play().catch(reject);
+    }).finally(() => {
+      controller.abort();
+      clearTimeout(timer);
+      video.cancelVideoFrameCallback(frame);
+      video.removeAttribute('src');
+      video.load();
+      URL.revokeObjectURL(url);
+    });
+  }
+
+  // Inspect real decoded samples without sending test audio to the speakers.
+  const context = new AudioContext();
+  const analyser = context.createAnalyser();
+  const silence = context.createGain();
+  silence.gain.value = 0;
+  context.createMediaElementSource(video).connect(analyser).connect(silence).connect(context.destination);
+
+  async function run() {
+    button.disabled = true;
+    const results = {supported};
+    const advertised = supported.every(item => item.file !== 'no' && item.stream === 'yes');
+    statusLine.textContent = 'Checking playback…';
+    statusLine.className = '';
+    for (const id of ['file', 'stream']) document.getElementById(id).textContent = '';
+    try {
+      void context.resume();
+      const response = await fetch('/clip.mp4');
+      if (response.status === 204) {
+        statusLine.textContent = advertised
+          ? 'All types advertised. Decode checks skipped.'
+          : 'Missing media support. Decode checks skipped.';
+        statusLine.className = advertised ? 'pass' : 'fail';
+        return;
+      }
+      if (!response.ok) throw Error('Start the media fixture server with an MP4.');
+      video.hidden = false;
+      const data = await response.arrayBuffer();
+      results.pass = advertised;
+      for (const [id, label] of [['file', 'MP4'], ['stream', 'Media Source']]) {
+        const line = document.getElementById(id);
+        try {
+          results[id] = await play(data, analyser, id === 'stream');
+          line.className = 'pass';
+        } catch (error) {
+          results.pass = false;
+          results[id] = error.message;
+          line.className = 'fail';
+        }
+        line.textContent = label + ' · ' + results[id];
+      }
+      statusLine.textContent = results.pass ? 'Playback passed'
+        : advertised ? 'Playback failed. Click Run again if autoplay was blocked.'
+        : 'Missing media support.';
+    } catch (error) {
+      statusLine.textContent = error.message;
+    } finally {
+      if (!statusLine.className) statusLine.className = results.pass ? 'pass' : 'fail';
+      button.disabled = false;
+      if (location.hostname === '127.0.0.1') {
+        await fetch('/report', {method: 'POST', headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify(results)}).catch(() => {});
+      }
+    }
+  }
+  button.onclick = run;
+  run();
+</script>
+</html>

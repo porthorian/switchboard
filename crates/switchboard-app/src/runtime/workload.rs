@@ -216,6 +216,29 @@ fn measure_browser_workload() {
 #[test]
 #[ignore = "write an isolated local Smoke fixture for manual UI checks"]
 fn create_large_smoke_fixture() {
+    write_smoke_fixture(&large_session());
+}
+
+#[test]
+#[ignore = "write an isolated Smoke session for the loopback media probe"]
+fn create_media_smoke_fixture() {
+    let mut state = BrowserState::default();
+    let profile = state.add_profile("Playback");
+    let workspace_id = state.add_workspace(profile, "Media").unwrap();
+    apply_intent(
+        &mut state,
+        Intent::NewTab {
+            workspace_id,
+            url: Some("http://127.0.0.1:18765/media.html".into()),
+            make_active: true,
+        },
+    )
+    .unwrap();
+    state.reset_runtime_state();
+    write_smoke_fixture(&state);
+}
+
+fn write_smoke_fixture(state: &BrowserState) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../target")
         .canonicalize()
@@ -233,6 +256,6 @@ fn create_large_smoke_fixture() {
     assert!(dir.read_dir().unwrap().next().is_none());
     AppPersistence::open_path(dir.join("state.sqlite3"))
         .unwrap()
-        .commit(&large_session(), 1)
+        .commit(state, 1)
         .unwrap();
 }
