@@ -70,6 +70,8 @@ pub enum SearchResultKind {
     OpenTab,
     History,
     ArchivedTab,
+    SnoozedTab,
+    Address,
     Web,
 }
 
@@ -88,8 +90,18 @@ pub struct SearchResult {
     pub command: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverlayRect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub dim: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum UiCommand {
     UiReady {
         ui_version: String,
@@ -106,8 +118,26 @@ pub enum UiCommand {
         query: String,
         limit: Option<usize>,
     },
+    SubmitAddress {
+        text: String,
+        tab_id: Option<TabId>,
+    },
+    NewSidePage {
+        url: String,
+    },
+    FindInPage {
+        text: String,
+        backwards: bool,
+        find_next: bool,
+    },
+    StopFinding,
+    SetPanels {
+        left: bool,
+        right: bool,
+    },
     SetUiOverlay {
         visible: bool,
+        bounds: Option<OverlayRect>,
     },
     SetBrowserMode {
         active: bool,
@@ -132,6 +162,7 @@ pub enum UiCommand {
         url: String,
         make_active: bool,
     },
+    #[serde(skip_deserializing)]
     OpenLinkFromTab {
         source_tab_id: u64,
         generation: u64,
@@ -150,6 +181,41 @@ pub enum UiCommand {
     Reload,
     NewWorkspace {
         name: String,
+    },
+    SaveWorkspace {
+        workspace_id: Option<WorkspaceId>,
+        name: String,
+        icon: String,
+        color: u8,
+    },
+    ReorderWorkspace {
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
+    },
+    CleanWorkspace {
+        workspace_id: WorkspaceId,
+    },
+    CompleteTabs {
+        tab_ids: Vec<TabId>,
+    },
+    ReopenLast,
+    RestoreAndActivate {
+        tab_id: TabId,
+    },
+    PlaceTab {
+        tab_id: TabId,
+        placement: switchboard_core::PagePlacement,
+    },
+    SetTabMuted {
+        tab_id: TabId,
+        muted: bool,
+    },
+    DiscardTab {
+        tab_id: TabId,
+    },
+    TagTab {
+        tab_id: TabId,
+        tag: String,
     },
     NewProfile {
         name: String,
@@ -249,6 +315,7 @@ pub enum BridgeDecodeError {
     InvalidJson(String),
     UnsupportedVersion(u16),
     MissingRequestId,
+    InvalidArgument,
 }
 
 pub fn decode_client_message(payload: &str) -> Result<ClientEnvelope, BridgeDecodeError> {
@@ -264,6 +331,54 @@ pub fn decode_client_message(payload: &str) -> Result<ClientEnvelope, BridgeDeco
     }
     if envelope.request_id.trim().is_empty() || envelope.request_id.len() > 128 {
         return Err(BridgeDecodeError::MissingRequestId);
+    }
+    let valid = match &envelope.command {
+        UiCommand::SetUiOverlay { visible, bounds } => match bounds {
+            Some(rect) => {
+                *visible && (1..=1280).contains(&rect.width) && (1..=1600).contains(&rect.height)
+            }
+            None => !visible,
+        },
+        UiCommand::Search { query, .. } => query.len() <= 8192,
+        UiCommand::SubmitAddress { text, .. } => text.len() <= 8192,
+        UiCommand::FindInPage { text, .. } => text.len() <= 2048 && !text.contains('\0'),
+        UiCommand::CompleteTabs { tab_ids } => (1..=1000).contains(&tab_ids.len()),
+        UiCommand::NewProfile { name }
+        | UiCommand::RenameProfile { name, .. }
+        | UiCommand::NewWorkspace { name }
+        | UiCommand::RenameWorkspace { name, .. } => {
+            !name.trim().is_empty()
+                && name.chars().count() <= 80
+                && !name.chars().any(char::is_control)
+        }
+        UiCommand::RenameTab { title, .. } => {
+            title.len() <= 1024 && !title.chars().any(char::is_control)
+        }
+        UiCommand::SettingSet { key, value } => match (key.as_str(), value) {
+            ("homepage" | "new_tab_custom_url", SettingValue::Text(value)) => {
+                crate::search::allowed_content_url(value)
+            }
+            ("new_tab_behavior", SettingValue::Text(value)) => matches!(
+                value.as_str(),
+                "homepage" | "blank" | "custom" | "workspace_default"
+            ),
+            ("search_engine", SettingValue::Text(value)) => {
+                crate::search::ENGINES.iter().any(|(id, ..)| id == value)
+            }
+            (
+                "keybinding_close_tab"
+                | "keybinding_command_palette"
+                | "keybinding_focus_navigation"
+                | "keybinding_toggle_devtools",
+                SettingValue::Text(value),
+            ) => !value.is_empty() && value.len() <= 64 && value.is_ascii(),
+            ("warm_pool_budget", SettingValue::Int(budget)) => (0..=8).contains(budget),
+            _ => false,
+        },
+        _ => true,
+    };
+    if !valid {
+        return Err(BridgeDecodeError::InvalidArgument);
     }
     Ok(envelope)
 }
@@ -411,7 +526,28 @@ impl UiCommand {
                 scope: switchboard_core::ClearHistoryScope::All,
             },
             Self::SettingSet { key, value } => Intent::SettingSet { key, value },
+            Self::PlaceTab { tab_id, placement } => Intent::PlaceTab { tab_id, placement },
+            Self::ReorderWorkspace {
+                workspace_id,
+                before,
+            } => Intent::ReorderWorkspace {
+                workspace_id,
+                before,
+            },
+            Self::ReopenLast => Intent::ReopenLast,
+            Self::RestoreAndActivate { tab_id } => Intent::RestoreAndActivate { tab_id },
+            Self::TagTab { tab_id, tag } => Intent::TagTab { tab_id, tag },
+            Self::DiscardTab { tab_id } => Intent::DiscardTab { tab_id },
+            Self::SetTabMuted { tab_id, muted } => Intent::SetTabMuted { tab_id, muted },
             Self::NavigateActive { .. }
+            | Self::FindInPage { .. }
+            | Self::StopFinding
+            | Self::SetPanels { .. }
+            | Self::SubmitAddress { .. }
+            | Self::NewSidePage { .. }
+            | Self::SaveWorkspace { .. }
+            | Self::CompleteTabs { .. }
+            | Self::CleanWorkspace { .. }
             | Self::GoBack
             | Self::GoForward
             | Self::Reload

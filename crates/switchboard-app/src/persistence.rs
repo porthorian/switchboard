@@ -1,7 +1,9 @@
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -10,9 +12,10 @@ use switchboard_core::{
     Tab, TabId, TabRuntimeState, TabStatus, Workspace, WorkspaceId,
 };
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const META_SCHEMA_VERSION: &str = "schema_version";
 const META_REVISION: &str = "revision";
+const META_NEXT_PROFILE_ID: &str = "next_profile_id";
 const META_ACTIVE_PROFILE_ID: &str = "active_profile_id";
 const ENV_STATE_DB_PATH: &str = "SWITCHBOARD_STATE_DB_PATH";
 
@@ -109,7 +112,7 @@ impl AppPersistence {
 
         {
             let mut statement = self.connection.prepare(
-                "SELECT id, profile_id, name, primary_tab_id, secondary_tab_id, split_enabled, split_ratio
+                "SELECT id, profile_id, name, primary_tab_id, secondary_tab_id, split_enabled, split_ratio, icon, color
                  FROM workspaces ORDER BY profile_id, position, id",
             )?;
             let rows = statement.query_map([], |row| {
@@ -124,6 +127,8 @@ impl AppPersistence {
                     id,
                     profile_id,
                     name: row.get(2)?,
+                    icon: row.get(7)?,
+                    color: row.get(8)?,
                     tab_order: Vec::new(),
                     active_tab_id: primary_tab_id,
                     primary_tab_id,
@@ -156,7 +161,7 @@ impl AppPersistence {
             let mut statement = self.connection.prepare(
                 "SELECT id, profile_id, workspace_id, parent_tab_id, url, observed_title,
                         custom_title, pinned, locked, muted, status, status_time_ms,
-                        restore_parent_tab_id, restore_sibling_index, position, favicon_id
+                        restore_parent_tab_id, restore_sibling_index, position, favicon_id, tag
                  FROM tabs ORDER BY workspace_id, CASE WHEN position IS NULL THEN 1 ELSE 0 END, position, id",
             )?;
             let rows = statement.query_map([], load_tab)?;
@@ -248,27 +253,64 @@ impl AppPersistence {
         }
         {
             let mut statement = self.connection.prepare("SELECT id, profile_id, page_url, icon_url, png FROM favicons WHERE length(png) <= 32768 ORDER BY id DESC")?;
-            let rows = statement.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Vec<u8>>(4)?)))?;
+            let rows = statement.query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Vec<u8>>(4)?,
+                ))
+            })?;
             let mut total = 0usize;
             let mut profile_sizes = std::collections::BTreeMap::<ProfileId, usize>::new();
             for row in rows {
                 let (id, profile, page_url, icon_url, png) = row?;
                 let profile_id = ProfileId(as_u64(profile, "favicons.profile_id")?);
                 let bytes = profile_sizes.entry(profile_id).or_default();
-                if !state.profiles.contains_key(&profile_id) || !switchboard_core::favicon::valid_favicon_png(&png)
+                if !state.profiles.contains_key(&profile_id)
+                    || !switchboard_core::favicon::valid_favicon_png(&png)
                     || total + png.len() > switchboard_core::favicon::GLOBAL_FAVICON_BUDGET
-                    || *bytes + png.len() > switchboard_core::favicon::PROFILE_FAVICON_BUDGET { continue; }
-                *bytes += png.len(); total += png.len();
+                    || *bytes + png.len() > switchboard_core::favicon::PROFILE_FAVICON_BUDGET
+                {
+                    continue;
+                }
+                *bytes += png.len();
+                total += png.len();
                 let id = as_u64(id, "favicons.id")?;
-                state.favicons.insert(id, switchboard_core::Favicon { id, profile_id, page_url, icon_url, png: png.into() });
+                Arc::make_mut(&mut state.favicons).insert(
+                    id,
+                    switchboard_core::Favicon {
+                        id,
+                        profile_id,
+                        page_url,
+                        icon_url,
+                        png: png.into(),
+                    },
+                );
             }
             for tab in state.tabs.values_mut() {
-                if !tab.favicon_id.is_some_and(|id| state.favicons.get(&id).is_some_and(|icon| icon.profile_id == tab.profile_id && icon.page_url == switchboard_core::favicon::page_key(&tab.url))) {
+                if !tab.favicon_id.is_some_and(|id| {
+                    state.favicons.get(&id).is_some_and(|icon| {
+                        icon.profile_id == tab.profile_id
+                            && icon.page_url == switchboard_core::favicon::page_key(&tab.url)
+                    })
+                }) {
                     tab.favicon_id = None;
                 }
             }
         }
         state.recompute_next_ids();
+        if let Some(value) = meta_value(&self.connection, META_NEXT_PROFILE_ID)? {
+            let next = value
+                .parse::<u64>()
+                .ok()
+                .filter(|id| (1..=i64::MAX as u64).contains(id))
+                .ok_or_else(|| {
+                    AppPersistenceError::InvalidData("invalid next profile ID".into())
+                })?;
+            state.reserve_profile_ids_before(next);
+        }
         state.reset_runtime_state();
         let revision = meta_value(&self.connection, META_REVISION)?
             .unwrap_or_else(|| "0".into())
@@ -283,7 +325,32 @@ impl Persistence for AppPersistence {
 
     fn commit(&mut self, state: &BrowserState, revision: u64) -> Result<(), Self::Error> {
         let transaction = self.connection.transaction()?;
-        save_state(&transaction, state, revision)?;
+        transaction.execute_batch(
+            "DELETE FROM history;
+             DELETE FROM tabs;
+             DELETE FROM workspaces;
+             DELETE FROM profiles;
+             DELETE FROM settings;",
+        )?;
+        save_state(
+            &transaction,
+            &BrowserState::default(),
+            state,
+            revision,
+            true,
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn commit_changes(
+        &mut self,
+        previous: &BrowserState,
+        state: &BrowserState,
+        revision: u64,
+    ) -> Result<(), Self::Error> {
+        let transaction = self.connection.transaction()?;
+        save_state(&transaction, previous, state, revision, false)?;
         transaction.commit()?;
         Ok(())
     }
@@ -368,43 +435,104 @@ fn migrate_v2(connection: &Connection) -> Result<(), AppPersistenceError> {
 }
 
 fn migrate(connection: &Connection) -> Result<(), AppPersistenceError> {
-    let has_meta: bool = connection.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')", [], |row| row.get(0))?;
-    if !has_meta { migrate_v2(connection)?; }
+    let has_meta: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_meta {
+        migrate_v2(connection)?;
+    }
     let version = meta_value(connection, META_SCHEMA_VERSION)?.unwrap_or_default();
-    if version == "3" { return Ok(()); }
-    if version != "2" { return Err(AppPersistenceError::InvalidData(format!("unsupported schema {version}"))); }
-    let result = connection.execute_batch(
-        "BEGIN IMMEDIATE;
-         ALTER TABLE tabs ADD COLUMN favicon_id INTEGER;
-         CREATE TABLE favicons (id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL,
-             page_url TEXT NOT NULL, icon_url TEXT NOT NULL, png BLOB NOT NULL CHECK(length(png) <= 32768));
-         CREATE INDEX favicons_profile_page ON favicons(profile_id, page_url);
-         UPDATE meta SET value='3' WHERE key='schema_version';
-         COMMIT;"
-    );
-    if result.is_err() { let _ = connection.execute_batch("ROLLBACK;"); }
-    result?;
+    if version == "4" {
+        return Ok(());
+    }
+    if version != "2" && version != "3" {
+        return Err(AppPersistenceError::InvalidData(format!(
+            "unsupported schema {version}"
+        )));
+    }
+    let tx = connection.unchecked_transaction()?;
+    if version == "2" {
+        tx.execute_batch(
+            "ALTER TABLE tabs ADD COLUMN favicon_id INTEGER;
+             CREATE TABLE favicons (id INTEGER PRIMARY KEY, profile_id INTEGER NOT NULL,
+                 page_url TEXT NOT NULL, icon_url TEXT NOT NULL, png BLOB NOT NULL CHECK(length(png) <= 32768));
+             CREATE INDEX favicons_profile_page ON favicons(profile_id, page_url);"
+        )?;
+    }
+    tx.execute_batch(
+        "ALTER TABLE workspaces ADD COLUMN icon TEXT NOT NULL DEFAULT '';
+         ALTER TABLE workspaces ADD COLUMN color INTEGER NOT NULL DEFAULT 0 CHECK(color BETWEEN 0 AND 8);
+         ALTER TABLE tabs ADD COLUMN tag TEXT NOT NULL DEFAULT '';
+         CREATE INDEX history_profile_sequence ON history(profile_id, sequence);
+         UPDATE meta SET value='4' WHERE key='schema_version';"
+    )?;
+    tx.commit()?;
     Ok(())
+}
+
+fn same_tab_fields(a: &Tab, b: &Tab) -> bool {
+    a.workspace_id == b.workspace_id
+        && a.profile_id == b.profile_id
+        && a.parent_tab_id == b.parent_tab_id
+        && a.url == b.url
+        && a.observed_title == b.observed_title
+        && a.custom_title == b.custom_title
+        && a.pinned == b.pinned
+        && a.locked == b.locked
+        && a.muted == b.muted
+        && a.status == b.status
+        && a.favicon_id == b.favicon_id
+        && a.tag == b.tag
 }
 
 fn save_state(
     transaction: &Transaction<'_>,
+    previous: &BrowserState,
     state: &BrowserState,
     revision: u64,
+    full: bool,
 ) -> Result<(), AppPersistenceError> {
-    transaction.execute_batch(
-        "PRAGMA defer_foreign_keys = ON;
-         DELETE FROM history;
-         DELETE FROM tabs;
-         DELETE FROM workspaces;
-         DELETE FROM profiles;
-         DELETE FROM settings;",
-    )?;
-
+    // Never use REPLACE for parent rows. Its implicit DELETE cascades to children.
+    for id in previous
+        .tabs
+        .keys()
+        .filter(|id| !state.tabs.contains_key(id))
+    {
+        transaction.execute("DELETE FROM tabs WHERE id=?1", [to_i64(id.0)?])?;
+    }
+    for id in previous
+        .workspaces
+        .keys()
+        .filter(|id| !state.workspaces.contains_key(id))
+    {
+        transaction.execute("DELETE FROM workspaces WHERE id=?1", [to_i64(id.0)?])?;
+    }
+    for id in previous
+        .profiles
+        .keys()
+        .filter(|id| !state.profiles.contains_key(id))
+    {
+        transaction.execute("DELETE FROM profiles WHERE id=?1", [to_i64(id.0)?])?;
+    }
+    for key in previous
+        .settings
+        .keys()
+        .filter(|key| !state.settings.contains_key(*key))
+    {
+        transaction.execute("DELETE FROM settings WHERE key=?1", [key])?;
+    }
     for (position, profile_id) in state.profiles.keys().enumerate() {
         let profile = &state.profiles[profile_id];
+        if previous.profiles.get(profile_id) == Some(profile)
+            && previous.profiles.len() == state.profiles.len()
+        {
+            continue;
+        }
         transaction.execute(
-            "INSERT INTO profiles(id, name, active_workspace_id, position) VALUES(?1, ?2, ?3, ?4)",
+            "INSERT INTO profiles(id, name, active_workspace_id, position) VALUES(?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, active_workspace_id=excluded.active_workspace_id, position=excluded.position",
             params![
                 to_i64(profile.id.0)?,
                 profile.name,
@@ -416,7 +544,12 @@ fn save_state(
             ],
         )?;
     }
+    let mut positions = BTreeMap::new();
     for profile in state.profiles.values() {
+        let previous_order = previous
+            .profiles
+            .get(&profile.id)
+            .map(|p| &p.workspace_order);
         for (position, workspace_id) in profile.workspace_order.iter().enumerate() {
             let workspace = state.workspaces.get(workspace_id).ok_or_else(|| {
                 AppPersistenceError::InvalidData(format!(
@@ -424,9 +557,25 @@ fn save_state(
                     workspace_id.0
                 ))
             })?;
+            let old = previous.workspaces.get(workspace_id);
+            if old.is_none_or(|old| old.tab_order != workspace.tab_order) {
+                for (index, id) in workspace.tab_order.iter().enumerate() {
+                    if old.and_then(|ws| ws.tab_order.get(index)) != Some(id) {
+                        positions.insert(*id, index);
+                    }
+                }
+            }
+            if old == Some(workspace)
+                && previous_order.and_then(|order| order.get(position)) == Some(workspace_id)
+            {
+                continue;
+            }
             transaction.execute(
-                "INSERT INTO workspaces(id, profile_id, name, primary_tab_id, secondary_tab_id, split_enabled, split_ratio, position)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO workspaces(id, profile_id, name, primary_tab_id, secondary_tab_id, split_enabled, split_ratio, position, icon, color)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, primary_tab_id=excluded.primary_tab_id,
+                    secondary_tab_id=excluded.secondary_tab_id, split_enabled=excluded.split_enabled,
+                    split_ratio=excluded.split_ratio, position=excluded.position, icon=excluded.icon, color=excluded.color",
                 params![
                     to_i64(workspace.id.0)?,
                     to_i64(workspace.profile_id.0)?,
@@ -436,18 +585,28 @@ fn save_state(
                     i64::from(workspace.split_enabled),
                     workspace.split_ratio.clamp(0.25, 0.75),
                     to_i64(position as u64)?,
+                    workspace.icon,
+                    workspace.color,
                 ],
             )?;
         }
     }
 
     for tab in state.tabs.values() {
-        let position = state
-            .workspaces
-            .get(&tab.workspace_id)
-            .and_then(|workspace| workspace.tab_order.iter().position(|id| *id == tab.id))
-            .map(|value| to_i64(value as u64))
+        let position = positions
+            .get(&tab.id)
+            .map(|p| to_i64(*p as u64))
             .transpose()?;
+        if let Some(old) = previous.tabs.get(&tab.id) {
+            if same_tab_fields(old, tab) {
+                if let Some(index) = position {
+                    transaction
+                        .prepare_cached("UPDATE tabs SET position=?1 WHERE id=?2")?
+                        .execute(params![index, to_i64(tab.id.0)?])?;
+                }
+                continue;
+            }
+        }
         let (status, status_time, restore_parent, restore_index) = match tab.status {
             TabStatus::Open => ("open", None, None, None),
             TabStatus::Done {
@@ -472,8 +631,14 @@ fn save_state(
         transaction.execute(
             "INSERT INTO tabs(id, profile_id, workspace_id, parent_tab_id, url, observed_title,
                               custom_title, pinned, locked, muted, status, status_time_ms,
-                              restore_parent_tab_id, restore_sibling_index, position, favicon_id)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                              restore_parent_tab_id, restore_sibling_index, position, favicon_id, tag)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+             ON CONFLICT(id) DO UPDATE SET workspace_id=excluded.workspace_id, parent_tab_id=excluded.parent_tab_id,
+                url=excluded.url, observed_title=excluded.observed_title, custom_title=excluded.custom_title,
+                pinned=excluded.pinned, locked=excluded.locked, muted=excluded.muted, status=excluded.status,
+                status_time_ms=excluded.status_time_ms, restore_parent_tab_id=excluded.restore_parent_tab_id,
+                restore_sibling_index=excluded.restore_sibling_index, favicon_id=excluded.favicon_id, tag=excluded.tag,
+                position=CASE WHEN excluded.status='open' THEN COALESCE(excluded.position,tabs.position) END",
             params![
                 to_i64(tab.id.0)?,
                 to_i64(tab.profile_id.0)?,
@@ -491,24 +656,37 @@ fn save_state(
                 restore_index,
                 position,
                 tab.favicon_id.map(to_i64).transpose()?,
+                tab.tag,
             ],
         )?;
     }
 
-    // Images have immutable IDs and are independent of the replacement of domain tables.
-    // Do not bind or rewrite every image on every navigation/loading-state commit.
-    let stored_ids: std::collections::BTreeSet<u64> = {
-        let mut statement = transaction.prepare("SELECT id FROM favicons")?;
-        let rows = statement.query_map([], |row| row.get::<_, i64>(0))?;
-        rows.map(|row| row.and_then(|id| as_u64(id, "favicons.id"))).collect::<Result<_, _>>()?
-    };
-    for id in &stored_ids {
-        if !state.favicons.contains_key(id) { transaction.execute("DELETE FROM favicons WHERE id=?1", [to_i64(*id)?])?; }
-    }
-    for icon in state.favicons.values().filter(|icon| !stored_ids.contains(&icon.id)) {
-        transaction.execute("INSERT INTO favicons(id, profile_id, page_url, icon_url, png) VALUES(?1, ?2, ?3, ?4, ?5)", params![to_i64(icon.id)?, to_i64(icon.profile_id.0)?, icon.page_url, icon.icon_url, icon.png.as_ref()])?;
+    if full || !Arc::ptr_eq(&state.favicons, &previous.favicons) {
+        let stored_ids: std::collections::BTreeSet<_> = if full {
+            let mut statement = transaction.prepare("SELECT id FROM favicons")?;
+            let rows = statement.query_map([], |row| as_u64(row.get(0)?, "favicons.id"))?;
+            rows.collect::<Result<_, _>>()?
+        } else {
+            previous.favicons.keys().copied().collect()
+        };
+        for id in stored_ids
+            .iter()
+            .filter(|id| !state.favicons.contains_key(id))
+        {
+            transaction.execute("DELETE FROM favicons WHERE id=?1", [to_i64(*id)?])?;
+        }
+        for icon in state
+            .favicons
+            .values()
+            .filter(|icon| !stored_ids.contains(&icon.id))
+        {
+            transaction.execute("INSERT INTO favicons(id, profile_id, page_url, icon_url, png) VALUES(?1, ?2, ?3, ?4, ?5)", params![to_i64(icon.id)?, to_i64(icon.profile_id.0)?, icon.page_url, icon.icon_url, icon.png.as_ref()])?;
+        }
     }
     for (key, value) in &state.settings {
+        if previous.settings.get(key) == Some(value) {
+            continue;
+        }
         let (kind, bool_value, int_value, text_value): (
             &str,
             Option<i64>,
@@ -520,30 +698,66 @@ fn save_state(
             SettingValue::Text(value) => ("text", None, None, Some(value)),
         };
         transaction.execute(
-            "INSERT INTO settings(key, value_type, bool_value, int_value, text_value) VALUES(?1, ?2, ?3, ?4, ?5)",
+            "INSERT OR REPLACE INTO settings(key, value_type, bool_value, int_value, text_value) VALUES(?1, ?2, ?3, ?4, ?5)",
             params![key, kind, bool_value, int_value, text_value],
         )?;
     }
 
-    for profile in state.profiles.values() {
-        if let Some(entries) = state.history.get(&profile.id) {
-            for entry in entries {
-                transaction.execute(
-                    "INSERT INTO history(profile_id, url, title, visit_count, last_visit_ms) VALUES(?1, ?2, ?3, ?4, ?5)",
-                    params![to_i64(profile.id.0)?, entry.url, entry.title, to_i64(entry.visit_count)?, entry.last_visit_ms],
-                )?;
+    // RecordHistory can only append a visit or coalesce the last visit.
+    for id in previous
+        .history
+        .keys()
+        .filter(|id| !state.history.contains_key(id))
+    {
+        transaction.execute("DELETE FROM history WHERE profile_id=?1", [to_i64(id.0)?])?;
+    }
+    for (id, entries) in &state.history {
+        let old = previous.history.get(id);
+        if old.is_some_and(|old| entries.shares_storage(old)) {
+            continue;
+        }
+        let before = old.map_or(0, |old| old.len());
+        if before > 0 && entries.len() == before {
+            let entry = &entries[before - 1];
+            let changed = transaction.execute(
+                "UPDATE history SET title=?2, visit_count=?3, last_visit_ms=?4
+                 WHERE sequence=(SELECT MAX(sequence) FROM history WHERE profile_id=?1)",
+                params![
+                    to_i64(id.0)?,
+                    entry.title,
+                    to_i64(entry.visit_count)?,
+                    entry.last_visit_ms
+                ],
+            )?;
+            if changed != 1 {
+                return Err(AppPersistenceError::InvalidData(
+                    "missing previous visit".into(),
+                ));
             }
         }
+        for i in before..entries.len() {
+            let entry = &entries[i];
+            transaction.prepare_cached(
+                "INSERT INTO history(profile_id, url, title, visit_count, last_visit_ms) VALUES(?1, ?2, ?3, ?4, ?5)"
+            )?.execute(params![to_i64(id.0)?, entry.url, entry.title, to_i64(entry.visit_count)?, entry.last_visit_ms])?;
+        }
     }
-
-    transaction.execute(
-        "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
-        params![META_SCHEMA_VERSION, SCHEMA_VERSION.to_string()],
-    )?;
+    if full
+        || previous.next_profile_id() != state.next_profile_id()
+        || previous.profiles.len() != state.profiles.len()
+    {
+        transaction.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
+            params![META_NEXT_PROFILE_ID, state.next_profile_id().to_string()],
+        )?;
+    }
     transaction.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         params![META_REVISION, revision.to_string()],
     )?;
+    if !full && state.active_profile_id == previous.active_profile_id {
+        return Ok(());
+    }
     transaction.execute(
         "INSERT OR REPLACE INTO meta(key, value) VALUES(?1, ?2)",
         params![
@@ -614,7 +828,11 @@ fn load_tab(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Tab, Option<i64>)> {
             pinned: row.get::<_, i64>(7)? != 0,
             locked: row.get::<_, i64>(8)? != 0,
             muted: row.get::<_, i64>(9)? != 0,
-            favicon_id: row.get::<_, Option<i64>>(15)?.map(|id| as_u64(id, "tabs.favicon_id")).transpose()?,
+            tag: row.get(16)?,
+            favicon_id: row
+                .get::<_, Option<i64>>(15)?
+                .map(|id| as_u64(id, "tabs.favicon_id"))
+                .transpose()?,
             status,
             loading: false,
             can_go_back: false,
@@ -656,11 +874,13 @@ fn backup_incompatible_database(path: &Path) -> Result<Option<PathBuf>, AppPersi
         None
     };
     drop(connection);
-    if version == Some(SCHEMA_VERSION) || version == Some(2) {
+    if version.is_some_and(|v| (2..=SCHEMA_VERSION).contains(&v)) {
         return Ok(None);
     }
     if version.is_some_and(|version| version > SCHEMA_VERSION) {
-        return Err(AppPersistenceError::InvalidData("database was created by a newer Switchboard version".into()));
+        return Err(AppPersistenceError::InvalidData(
+            "database was created by a newer Switchboard version".into(),
+        ));
     }
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -765,16 +985,62 @@ mod tests {
         assert_eq!(state.tabs[&TabId(1)].title, "Custom");
         assert!(state.tabs[&TabId(1)].pinned);
         assert_eq!(state.history[&ProfileId(1)][0].visit_count, 7);
-        assert_eq!(state.settings["search_engine"], SettingValue::Text("kagi".into()));
-        assert_eq!(meta_value(&persistence.connection, META_SCHEMA_VERSION).unwrap().as_deref(), Some("3"));
+        assert_eq!(
+            state.settings["search_engine"],
+            SettingValue::Text("kagi".into())
+        );
+        assert_eq!(
+            meta_value(&persistence.connection, META_SCHEMA_VERSION)
+                .unwrap()
+                .as_deref(),
+            Some("4")
+        );
     }
+    #[test]
+    fn migration_from_v3_preserves_icons_and_rolls_back_as_a_unit() {
+        let connection = Connection::open_in_memory().unwrap();
+        migrate_v2(&connection).unwrap();
+        connection.execute_batch(
+            "ALTER TABLE tabs ADD COLUMN favicon_id INTEGER;
+             CREATE TABLE favicons(id INTEGER PRIMARY KEY, profile_id INTEGER, page_url TEXT, icon_url TEXT, png BLOB);
+             INSERT INTO favicons VALUES(17, 1, 'https://sample.test', 'https://sample.test/icon', X'FF');
+             UPDATE meta SET value='3' WHERE key='schema_version';
+             CREATE INDEX history_profile_sequence ON history(profile_id);"
+        ).unwrap();
+        assert!(migrate(&connection).is_err());
+        assert!(connection.prepare("SELECT icon FROM workspaces").is_err());
+        assert_eq!(
+            meta_value(&connection, META_SCHEMA_VERSION)
+                .unwrap()
+                .as_deref(),
+            Some("3")
+        );
+        connection
+            .execute_batch("DROP INDEX history_profile_sequence")
+            .unwrap();
+        migrate(&connection).unwrap();
+        assert_eq!(
+            connection
+                .query_row("SELECT id FROM favicons", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            17
+        );
+    }
+
     #[test]
     fn failed_migration_rolls_back_added_column_and_version() {
         let connection = Connection::open_in_memory().unwrap();
         migrate_v2(&connection).unwrap();
-        connection.execute("CREATE TABLE favicons (sentinel INTEGER)", []).unwrap();
+        connection
+            .execute("CREATE TABLE favicons (sentinel INTEGER)", [])
+            .unwrap();
         assert!(migrate(&connection).is_err());
-        assert_eq!(meta_value(&connection, META_SCHEMA_VERSION).unwrap().as_deref(), Some("2"));
+        assert_eq!(
+            meta_value(&connection, META_SCHEMA_VERSION)
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
         assert!(connection.prepare("SELECT favicon_id FROM tabs").is_err());
     }
     #[test]
@@ -782,8 +1048,19 @@ mod tests {
         let mut state = seeded_state();
         let tab_id = *state.tabs.keys().next().unwrap();
         let mut png = vec![0; 33];
-        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"); png[19] = 32; png[23] = 32;
-        switchboard_core::reducer::apply_intent(&mut state, Intent::ObserveTabFavicon { tab_id, page_url: "https://example.com".into(), icon_url: "https://example.com/icon.png".into(), png }).unwrap();
+        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        png[19] = 32;
+        png[23] = 32;
+        switchboard_core::reducer::apply_intent(
+            &mut state,
+            Intent::ObserveTabFavicon {
+                tab_id,
+                page_url: "https://example.com".into(),
+                icon_url: "https://example.com/icon.png".into(),
+                png,
+            },
+        )
+        .unwrap();
         let id = state.tabs[&tab_id].favicon_id.unwrap();
         let mut persistence = AppPersistence::open_in_memory().unwrap();
         persistence.commit(&state, 8).unwrap();
@@ -793,7 +1070,10 @@ mod tests {
         assert_eq!(revision, 9);
         assert_eq!(loaded.tabs[&tab_id].favicon_id, Some(id));
         assert_eq!(loaded.favicons[&id], state.favicons[&id]);
-        assert_eq!(loaded.tabs[&tab_id].runtime_state, TabRuntimeState::Discarded);
+        assert_eq!(
+            loaded.tabs[&tab_id].runtime_state,
+            TabRuntimeState::Discarded
+        );
         let serialized = serde_json::to_string(&loaded).unwrap();
         assert!(!serialized.contains("png"));
         assert!(!serialized.contains("icon_url"));
@@ -826,6 +1106,119 @@ mod tests {
             })
             .unwrap();
         engine.state().clone()
+    }
+
+    #[test]
+    fn deleted_profile_cache_is_not_reused_after_restart() {
+        let mut db = AppPersistence::open_in_memory().unwrap();
+        let mut state = seeded_state();
+        let deleted = state.add_profile("Deleted");
+        state.add_workspace(deleted, "Old").unwrap();
+        db.commit(&state, 1).unwrap();
+        // Simulate the first deletion after upgrading an existing database.
+        db.connection
+            .execute("DELETE FROM meta WHERE key='next_profile_id'", [])
+            .unwrap();
+        let mut remaining = state.clone();
+        switchboard_core::reducer::apply_intent(
+            &mut remaining,
+            Intent::DeleteProfile {
+                profile_id: deleted,
+            },
+        )
+        .unwrap();
+        db.commit_changes(&state, &remaining, 2).unwrap();
+        let (mut restored, _) = db.load().unwrap().unwrap();
+        assert!(restored.add_profile("New").0 > deleted.0);
+    }
+
+    #[test]
+    fn changes_write_only_dirty_rows_and_roll_back_atomically() {
+        let mut db = AppPersistence::open_in_memory().unwrap();
+        let mut state = seeded_state();
+        let profile_id = state.active_profile_id.unwrap();
+        let workspace_id = state.active_workspace_id().unwrap();
+        let tab_id = state.workspaces[&workspace_id].primary_tab_id.unwrap();
+        db.commit_changes(&BrowserState::default(), &state, 0)
+            .unwrap();
+        let mut revision = 0;
+        let mut send = |db: &mut AppPersistence, intent| {
+            let mut next = state.clone();
+            switchboard_core::reducer::apply_intent(&mut next, intent).unwrap();
+            revision += 1;
+            db.commit_changes(&state, &next, revision).unwrap();
+            state = next;
+        };
+        for index in 0..130 {
+            send(
+                &mut db,
+                Intent::RecordHistory {
+                    profile_id,
+                    url: format!("https://site.test/{index}"),
+                    title: index.to_string(),
+                    visited_at_ms: index,
+                },
+            );
+        }
+        send(
+            &mut db,
+            Intent::RecordHistory {
+                profile_id,
+                url: "https://site.test/129".into(),
+                title: "Again".into(),
+                visited_at_ms: 131,
+            },
+        );
+        send(
+            &mut db,
+            Intent::SaveWorkspace {
+                profile_id,
+                workspace_id: Some(workspace_id),
+                name: "Work".into(),
+                icon: "📚".into(),
+                color: 5,
+            },
+        );
+        send(
+            &mut db,
+            Intent::TagTab {
+                tab_id,
+                tag: "Docs".into(),
+            },
+        );
+        send(
+            &mut db,
+            Intent::NewTab {
+                workspace_id,
+                url: Some("https://two.test".into()),
+                make_active: true,
+            },
+        );
+        db.connection.execute_batch(
+            "CREATE TRIGGER no_visit_delete BEFORE DELETE ON history BEGIN SELECT RAISE(ABORT, 'history deleted'); END;
+             CREATE TRIGGER no_tab_delete BEFORE DELETE ON tabs BEGIN SELECT RAISE(ABORT, 'tab deleted'); END;
+             CREATE TRIGGER no_tab_update BEFORE UPDATE ON tabs BEGIN SELECT RAISE(ABORT, 'tab rewritten'); END;"
+        ).unwrap();
+        send(&mut db, Intent::ActivateTab { tab_id });
+        send(
+            &mut db,
+            Intent::ObserveTabLoading {
+                tab_id,
+                is_loading: true,
+            },
+        );
+        let (stored, version) = db.load().unwrap().unwrap();
+        assert_eq!(version, revision);
+        assert_eq!(stored.history, state.history);
+        assert_eq!(stored.history[&profile_id].len(), 130);
+        assert_eq!(stored.history[&profile_id][129].visit_count, 2);
+        assert_eq!(stored.workspaces, state.workspaces);
+        assert_eq!(stored.tabs[&tab_id].tag, "Docs");
+        let mut invalid = state.clone();
+        invalid.workspaces.get_mut(&workspace_id).unwrap().name = "Should roll back".into();
+        invalid.tabs.get_mut(&tab_id).unwrap().locked = true;
+        assert!(db.commit_changes(&state, &invalid, revision + 1).is_err());
+        assert_eq!(db.load().unwrap().unwrap(), (stored, revision));
     }
 
     #[test]

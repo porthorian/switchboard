@@ -4,9 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Switchboard</title>
-  <style>
-/* __SWITCHBOARD_UI_SHELL_CSS__ */
-  </style>
+  <link rel="stylesheet" href="app://ui/shell.css">
+  <script defer src="app://ui/shell.js"></script>
 </head>
 <body>
   <svg class="icon-defs" aria-hidden="true" xmlns="http://www.w3.org/2000/svg"><defs>
@@ -22,177 +21,134 @@
     <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 4v5h5M3 9a9 9 0 1 1 0 6M12 7v5l3 2"/></symbol>
     <symbol id="i-archive" viewBox="0 0 24 24"><path d="M4 8h16v12H4zM3 4h18v4H3zM9 12h6"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-left" viewBox="0 0 24 24"><path d="M9 4v16 M10 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z M6 8h.1M6 11h.1"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="M15 4v16 M14 4H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2Z M18 8h.1M18 11h.1"/></symbol>
+    <symbol id="i-clean" viewBox="0 0 24 24"><path d="M20.5 6C20.5 1 3 2 3 6s18 4 18 0c0-2.3-8.3-2-12-1M5 11c2.7 2 14.8 1.4 14-.5-.5-.7-5.4-.2-6.6 0M8 15c2 1.4 10 1 9-1M11 18.5h3.5M12.5 21h.1"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="m10 13 4-4m-3.5-1 2.3-2.3a4.3 4.3 0 0 1 6.1 6.1L16 14.7M13.5 16l-2.3 2.3a4.3 4.3 0 0 1-6.1-6.1L8 9.3"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4 12 5 5L20 6"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-up" viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M3 8h17l-4-4m5 12H4l4 4"/></symbol>
+    <symbol id="i-done" viewBox="0 0 24 24"><path d="M5 5h14v14H5zM8 12l3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 10 0v3M5 10h14v11H5ZM12 14v3"/></symbol>
+    <symbol id="i-unlock" viewBox="0 0 24 24"><path d="M7 10V7a5 5 0 0 1 9.6-2M5 10h14v11H5ZM12 14v3"/></symbol>
+    <symbol id="i-pin" viewBox="0 0 24 24"><path d="m14 3 7 7m-2-1-6 6 .5 4L5 10.5 9 11l6-6M9 15l-6 6"/></symbol>
+    <symbol id="i-snooze" viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 16 0 8 8 0 0 0-16 0M12 7v5l3 1.5M5 3 2 6m17-3 3 3"/></symbol>
+    <symbol id="i-tag" viewBox="0 0 24 24"><path d="M4 4h8l9 9-8 8-9-9ZM8.5 8.5h.1"/></symbol>
+    <symbol id="i-keyboard" viewBox="0 0 24 24"><path d="M3 5h18a1 1 0 0 1 1 1v12H2V6a1 1 0 0 1 1-1ZM6 9h.1M10 9h.1M14 9h.1M18 9h.1M6 12h.1M10 12h.1M14 12h.1M18 12h.1M8 15h8"/></symbol>
+    <symbol id="i-command" viewBox="0 0 24 24"><path d="M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3Z"/></symbol>
+    <symbol id="i-help" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M9 9a3 3 0 1 1 5 2c-1 1-2 1-2 3m0 3h.1"/></symbol>
+    <symbol id="i-profile" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M9 10a3 3 0 1 0 6 0 3 3 0 0 0-6 0M5.5 18a8 8 0 0 1 13 0"/></symbol>
+    <symbol id="i-move" viewBox="0 0 24 24"><path d="M3 6h7l2 2h9v11H3Zm5 7h8m-3-2.5L16 13l-3 2.5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M8 8h12v12H8zM5 16H4V4h12v1"/></symbol>
+    <symbol id="i-rename" viewBox="0 0 24 24"><path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/></symbol>
+    <symbol id="i-indent" viewBox="0 0 24 24"><path d="M4 5h16M4 19h16M12 10h8M12 14h8M3 12h5m-3-3 3 3-3 3"/></symbol>
+    <symbol id="i-outdent" viewBox="0 0 24 24"><path d="M4 5h16M4 19h16M12 10h8M12 14h8M8 12H3m3-3-3 3 3 3"/></symbol>
+    <symbol id="i-muted" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Zm13 1 5 5m0-5-5 5"/></symbol>
+    <symbol id="i-sound" viewBox="0 0 24 24"><path d="M3 9h4l5-4v14l-5-4H3Zm13-1a6 6 0 0 1 0 8m3-11a10 10 0 0 1 0 14"/></symbol>
+    <symbol id="i-leaf" viewBox="0 0 24 24"><path d="M4 20 15 9M6 17C1 5 13 7 20 3c.5 11-2 18-14 14Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18m-15 0 1 15h10l1-15M9 6V3h6v3m-5 4v7m4-7v7"/></symbol>
+    <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 11 12 3l9 8M5 10v10h5v-6h4v6h5V10"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 18 0 9 9 0 0 0-18 0M3 12h18M12 3c-5 4-5 14 0 18m0-18c5 4 5 14 0 18"/></symbol>
+    <symbol id="i-enter" viewBox="0 0 24 24"><path d="M20 5v10H4m5-5-5 5 5 5"/></symbol>
+    <symbol id="i-tools" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5m8-10 5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="i-subpage" viewBox="0 0 24 24"><path d="M6 3v12h14m-5-5 5 5-5 5"/></symbol>
+    <symbol id="i-dot" viewBox="0 0 24 24"><path d="M5 12a7 7 0 1 0 14 0 7 7 0 0 0-14 0"/></symbol>
+    <symbol id="i-mark" viewBox="0 0 24 24"><path d="M10 4H6a3 3 0 0 0-3 3v3a3 3 0 0 0 3 3h12a3 3 0 0 1 3 3v1a3 3 0 0 1-3 3h-5M14 4h7M3 20h6"/></symbol>
   </defs></svg>
-  <div class="topbar">
-    <div class="topbar-inner">
-      <div class="titlebar-pad"></div>
-      <div class="nav-row">
-        <button id="nav-back" class="nav-btn" type="button" aria-label="Back" title="Back"><svg class="icon"><use href="#i-back"/></svg></button>
-        <button id="nav-forward" class="nav-btn" type="button" aria-label="Forward" title="Forward"><svg class="icon"><use href="#i-forward"/></svg></button>
-        <button id="nav-reload" class="nav-btn" type="button" aria-label="Reload" title="Reload"><svg class="icon"><use href="#i-reload"/></svg></button>
-        <div id="address-field" class="address-field">
-          <button id="address-title" class="address-title" type="button" aria-label="Edit address" title="Edit address · ⌘L"><span id="address-icon" class="site-icon"></span><span id="address-label">New Page</span></button>
-          <input id="url" class="uri-input" aria-label="Page address" autocomplete="off" spellcheck="false" hidden>
+
+  <header id="toolbar" aria-label="Browser controls">
+    <div id="leading">
+      <button id="sidebar-toggle" class="tool" data-action="toggle_left" title="Toggle sidebar  ⌘S" aria-label="Toggle sidebar  ⌘S"><svg class="icon" aria-hidden="true"><use href="#i-left"/></svg></button>
+      <button id="clean" class="tool" data-action="clean" title="Clean up workspace" aria-label="Clean up workspace"><svg class="icon" aria-hidden="true"><use href="#i-clean"/></svg></button>
+      <button id="new-page" class="tool" data-action="new_page" title="Lazy Search  Space" aria-label="Lazy Search  Space"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></button>
+    </div>
+    <div id="address">
+      <div id="navigation">
+        <button id="back" class="tool" data-action="back" title="Back  ⌘[" aria-label="Back  ⌘["><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></button>
+        <button id="forward" class="tool" data-action="forward" title="Forward  ⌘]" aria-label="Forward  ⌘]"><svg class="icon" aria-hidden="true"><use href="#i-forward"/></svg></button>
+        <button id="reload" class="tool" data-action="reload" title="Reload  ⌘R" aria-label="Reload  ⌘R"><svg class="icon" aria-hidden="true"><use href="#i-reload"/></svg></button>
+      </div>
+      <div id="destinations">
+        <button id="address-title" data-action="focus_navigation" aria-label="Edit address">
+          <span id="crumb"></span><span id="address-icon"></span><bdi id="address-label"></bdi>
+          <span class="origin" id="address-origin"></span>
+        </button>
+        <button id="side-address" aria-label="Edit side page address" hidden>
+          <span id="side-icon"></span><bdi id="side-label"></bdi>
+          <span class="origin" id="side-origin"></span>
+        </button>
+      </div>
+      <input id="url" placeholder="Search or enter an address" aria-label="Page address" autocomplete="off" spellcheck="false" maxlength="8192" hidden>
+      <div id="address-actions">
+        <button id="page-menu" class="tool" data-action="page_menu" title="Page actions" aria-label="Page actions"><svg class="icon" aria-hidden="true"><use href="#i-more"/></svg></button>
+        <button id="copy" class="tool" data-action="copy" title="Copy link  L" aria-label="Copy link  L"><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg></button>
+      </div>
+      <div id="find-bar" hidden>
+        <svg class="icon"><use href="#i-search"/></svg>
+        <input id="find-text" placeholder="Find on page" aria-label="Find on page" autocomplete="off" maxlength="512">
+        <button id="find-previous" class="tool" data-action="find_previous" title="Previous match  ⇧↵" aria-label="Previous match  ⇧↵"><svg class="icon" aria-hidden="true"><use href="#i-up"/></svg></button>
+        <button id="find-next" class="tool" data-action="find_next" title="Next match  ↵" aria-label="Next match  ↵"><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></button>
+        <button id="find-close" class="tool" data-action="stop_find" title="Close find  Esc" aria-label="Close find  Esc"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
+      <div id="feedback" role="status" hidden></div>
+    </div>
+    <div id="trailing">
+      <button id="focus" class="tool" data-action="focus" title="Focus mode  F" aria-label="Focus mode  F"><svg class="icon" aria-hidden="true"><use href="#i-focus"/></svg></button>
+      <button id="split" class="tool" data-action="split" title="Split screen  ⇧Space" aria-label="Split screen  ⇧Space"><svg class="icon" aria-hidden="true"><use href="#i-split"/></svg></button>
+      <button id="side-toggle" class="tool" data-action="toggle_right" title="Toggle side panel  ⇧⌘S" aria-label="Toggle side panel  ⇧⌘S"><svg class="icon" aria-hidden="true"><use href="#i-right"/></svg></button>
+      <button id="settings" class="tool" data-action="settings" title="Settings  ⌘," aria-label="Settings  ⌘,"><svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg></button>
+    </div>
+  </header>
+
+  <aside id="sidebar" aria-label="Workspaces and pages">
+    <nav id="rail" aria-label="Workspaces">
+      <div id="workspaces"></div>
+      <button id="add-workspace" class="tool" data-action="new_workspace" title="New workspace  W" aria-label="New workspace  W"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg></button>
+    </nav>
+    <button id="workspace-title" data-action="workspace_menu" aria-haspopup="menu">
+      <bdi id="workspace-name"></bdi><span id="workspace-icon"></span>
+    </button>
+    <div id="pages" aria-label="Open pages">
+      <div id="page-stack"></div>
+    </div>
+    <div id="multi-bar" hidden>
+      <span id="selection-count"></span>
+      <button id="selection-done" class="tool" data-action="complete_selection" title="Mark selection done" aria-label="Mark selection done"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button>
+      <button id="selection-clear" class="tool" data-action="clear_selection" title="Clear selection  Esc" aria-label="Clear selection  Esc"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+    </div>
+    <footer>
+      <button id="profiles" class="tool" data-action="profiles" title="Profiles" aria-label="Profiles"><svg class="icon" aria-hidden="true"><use href="#i-profile"/></svg></button>
+      <button id="mode" data-action="mode" title="Keyboard mode"></button>
+      <button id="open-commands" class="tool" data-action="commands" title="Commands  ⌘K" aria-label="Commands  ⌘K"><svg class="icon" aria-hidden="true"><use href="#i-command"/></svg></button>
+      <button id="open-help" class="tool" data-action="keyboard" title="Keyboard shortcuts  ?" aria-label="Keyboard shortcuts  ?"><svg class="icon" aria-hidden="true"><use href="#i-help"/></svg></button>
+    </footer>
+  </aside>
+
+  <main id="stage">
+    <section id="empty" hidden>
+      <div class="welcome">
+        <svg class="icon brand" aria-hidden="true"><use href="#i-mark"/></svg>
+        <h1 id="empty-title">Switchboard</h1>
+        <button id="start" data-action="new_page">
+          <svg class="icon"><use href="#i-search"/></svg>
+          <span>Search or enter an address</span><kbd>Space</kbd>
+        </button>
+        <div class="start-tools">
+          <button data-action="history">History</button>
+          <button data-action="done">Done Pages</button>
+          <button data-action="keyboard">Shortcuts</button>
         </div>
       </div>
-      <div class="titlebar-tools">
-        <span id="mode-indicator" class="mode-indicator" aria-live="polite">BROWSER</span>
-        <button id="split-toggle" class="devtools-toggle" type="button" aria-label="Split view" title="Split · right-click to swap sides"><svg class="icon"><use href="#i-split"/></svg></button>
-        <input id="split-ratio" class="split-ratio" type="range" min="25" max="75" step="1" value="50" aria-label="Split divider position" hidden>
-        <button id="focus-toggle" class="devtools-toggle" type="button" aria-label="Focus mode" title="Focus mode"><svg class="icon"><use href="#i-focus"/></svg></button>
-        <button id="settings-toggle" class="settings-toggle" type="button" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-expanded="false"><svg class="icon"><use href="#i-settings"/></svg></button>
-        <div class="shell-menu">
-          <button id="toolbar-more" class="nav-btn" type="button" aria-label="More tools" title="More tools" aria-haspopup="menu" aria-expanded="false"><svg class="icon"><use href="#i-more"/></svg></button>
-          <div id="toolbar-menu" class="shell-popover" role="menu" hidden><button id="devtools-toggle" class="menu-action" role="menuitem" type="button">Developer Tools <kbd>⌘⇧I</kbd></button></div>
-        </div>
-      </div>
-    </div>
+    </section>
+    <div id="restore" hidden>Opening page…</div>
+    <div id="divider" role="separator" aria-label="Split position" aria-orientation="vertical" tabindex="0" aria-valuemin="25" aria-valuemax="75" title="Drag to resize · Double-click to center" hidden></div>
+  </main>
+
+  <aside id="side-panel" aria-label="Side panel" hidden></aside>
+  <div id="backdrop" hidden>
+    <section id="popup" tabindex="-1" role="dialog" aria-modal="true"></section>
   </div>
-  <div class="leftshell">
-    <div class="workspace-rail">
-      <div class="workspace-rail-main">
-        <div id="workspace-list" class="workspace-list"></div>
-        <button id="workspace-new" class="workspace-new" type="button" aria-label="New Workspace">+</button>
-      </div>
-      <div class="workspace-rail-footer">
-        <div class="profile-menu">
-          <button
-            id="profile-menu-button"
-            class="profile-menu-button"
-            type="button"
-            aria-label="Active profile"
-            aria-haspopup="listbox"
-            aria-expanded="false"
-          >
-            <span id="profile-menu-label" class="profile-menu-label">P</span>
-            <span class="profile-chevron" aria-hidden="true">⌄</span>
-          </button>
-          <div id="profile-menu-popover" class="profile-menu-popover" role="listbox" aria-label="Profiles" hidden>
-            <div id="profile-menu-list" class="profile-menu-list"></div>
-            <form id="profile-editor" class="profile-editor" hidden>
-              <input
-                id="profile-editor-input"
-                class="profile-editor-input"
-                type="text"
-                autocomplete="off"
-                spellcheck="false"
-                aria-label="Profile Name"
-              >
-              <div class="profile-editor-actions">
-                <button id="profile-editor-submit" class="profile-editor-btn primary" type="submit">Save</button>
-                <button id="profile-editor-cancel" class="profile-editor-btn" type="button">Cancel</button>
-              </div>
-            </form>
-            <button id="profile-rename" class="profile-menu-action" type="button">Rename Active Profile</button>
-            <button id="profile-delete" class="profile-menu-action danger" type="button">Delete Active Profile</button>
-          </div>
-        </div>
-        <button id="profile-new" class="profile-new" type="button" aria-label="New Profile">+</button>
-      </div>
-    </div>
-    <div class="tab-pane">
-      <div class="tab-pane-header">
-        <div id="workspace-title-wrap" class="workspace-title-wrap" role="button" tabindex="0" aria-label="Rename Workspace">
-          <span id="workspace-title" class="workspace-title">Workspace</span>
-          <input id="workspace-title-input" class="workspace-title-input" type="text" spellcheck="false" autocomplete="off" aria-label="Workspace Name">
-          <span class="workspace-title-hint">Rename Workspace</span>
-        </div>
-        <div class="workspace-actions">
-          <div class="shell-menu">
-            <button id="workspace-more" class="workspace-action" type="button" aria-label="Workspace actions" title="Workspace actions" aria-haspopup="menu" aria-expanded="false"><svg class="icon"><use href="#i-more"/></svg></button>
-            <div id="workspace-menu" class="shell-popover" role="menu" hidden><button id="workspace-delete" class="menu-action danger" role="menuitem" type="button">Delete workspace</button></div>
-          </div>
-        </div>
-      </div>
-      <div id="tab-list" class="tab-list"></div>
-      <div class="tab-footer-actions">
-        <button id="tab-new" class="tab-new" type="button"><svg class="icon"><use href="#i-plus"/></svg>New Page</button>
-        <button id="archive-open" class="tab-footer-action" type="button" aria-label="Archive" title="Archive"><svg class="icon"><use href="#i-archive"/></svg></button>
-      </div>
-    </div>
-  </div>
-  <div class="content-surround" aria-hidden="true"></div>
-  <div id="restore-placeholder" class="restore-placeholder" hidden>
-    <span class="restore-spinner" aria-hidden="true"></span>
-    <span>Restoring tab…</span>
-  </div>
-  <div id="settings-backdrop" class="settings-backdrop" hidden></div>
-  <div id="command-backdrop" class="command-backdrop" hidden></div>
-  <div id="command-panel" class="command-panel" role="dialog" aria-modal="true" aria-label="Lazy Search" hidden>
-    <form id="command-form" class="command-form">
-      <label class="command-label" for="command-input"><svg class="icon"><use href="#i-search"/></svg><span class="sr-only">Lazy Search</span></label>
-      <input
-        id="command-input"
-        class="command-input"
-        type="text"
-        autocomplete="off"
-        spellcheck="false"
-        placeholder="Search tabs, history, or enter an address…"
-        role="combobox" aria-autocomplete="list" aria-controls="command-results" aria-expanded="true"
-      >
-      <div id="command-results" class="command-results" role="listbox"></div>
-      <p class="command-hint">↑↓ select · Enter open · Esc close · &gt; commands · history: · done:</p>
-    </form>
-  </div>
-  <div id="settings-panel" class="settings-panel" role="dialog" aria-modal="true" aria-label="Browser Settings" hidden>
-    <div class="settings-panel-header">
-      <div>
-        <h2 class="settings-panel-title">Browser Settings</h2>
-        <p class="settings-panel-subtitle">Preferences that shape default navigation behavior.</p>
-      </div>
-      <button id="settings-close" class="settings-close" type="button" aria-label="Close Settings">×</button>
-    </div>
-    <div class="settings-grid">
-      <label class="settings-field">
-        <span class="settings-label">Default Search Engine</span>
-        <select id="settings-search-engine" class="settings-select">
-          <option value="google">Google</option>
-          <option value="duckduckgo">DuckDuckGo</option>
-          <option value="bing">Bing</option>
-          <option value="brave">Brave</option>
-          <option value="kagi">Kagi</option>
-          <option value="startpage">Startpage</option>
-        </select>
-      </label>
-      <label class="settings-field">
-        <span class="settings-label">New Tab Behavior</span>
-        <select id="settings-new-tab-behavior" class="settings-select">
-          <option value="homepage">Homepage</option>
-          <option value="blank">Blank</option>
-          <option value="custom">Custom URL</option>
-          <option value="workspace_default">Workspace Default</option>
-        </select>
-      </label>
-      <label class="settings-field settings-field-wide">
-        <span class="settings-label">Homepage</span>
-        <input id="settings-homepage" class="settings-input" type="text" spellcheck="false" autocomplete="off">
-      </label>
-      <label id="settings-custom-url-field" class="settings-field settings-field-wide">
-        <span class="settings-label">Custom New Tab URL</span>
-        <input id="settings-custom-url" class="settings-input" type="text" spellcheck="false" autocomplete="off">
-      </label>
-      <label class="settings-field">
-        <span class="settings-label">Shortcut: Close Active Tab</span>
-        <input id="settings-keybinding-close-tab" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="mod+w">
-      </label>
-      <label class="settings-field">
-        <span class="settings-label">Shortcut: Command Bar</span>
-        <input id="settings-keybinding-command" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="space">
-      </label>
-      <label class="settings-field settings-field-wide">
-        <span class="settings-label">Shortcut: Focus Top Navigation</span>
-        <input id="settings-keybinding-focus-nav" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="mod+l">
-      </label>
-      <label class="settings-field settings-field-wide">
-        <span class="settings-label">Shortcut: Toggle DevTools</span>
-        <input id="settings-keybinding-devtools" class="settings-input" type="text" spellcheck="false" autocomplete="off" placeholder="mod+shift+i">
-      </label>
-      <div class="settings-divider settings-field-wide">Password extensions</div>
-      <div class="settings-note settings-field-wide">Unavailable in this alpha: the Bitwarden, 1Password, and LastPass custom-chrome compatibility gate has not passed.</div>
-    </div>
-  </div>
-  <script>
-// __SWITCHBOARD_UI_SHELL_JS__
-  </script>
 </body>
 </html>

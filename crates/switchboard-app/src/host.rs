@@ -109,7 +109,11 @@ impl Error for HostError {}
 pub trait CefHost {
     type Error;
 
-    fn publish_favicons(&mut self, _icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>) {}
+    fn publish_favicons(
+        &mut self,
+        _icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>,
+    ) {
+    }
 
     fn create_window(&mut self, title: &str, size: WindowSize) -> Result<WindowId, Self::Error>;
 
@@ -147,6 +151,28 @@ pub trait CefHost {
 
     fn set_focus_mode(&mut self, active: bool) -> Result<(), Self::Error>;
 
+    fn set_panels(&mut self, _left: bool, _right: bool) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn find_in_page(
+        &mut self,
+        _view_id: ContentViewId,
+        _text: &str,
+        _backwards: bool,
+        _find_next: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn set_content_muted(
+        &mut self,
+        _view_id: ContentViewId,
+        _muted: bool,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
     fn go_back(&mut self, view_id: ContentViewId) -> Result<(), Self::Error>;
 
     fn go_forward(&mut self, view_id: ContentViewId) -> Result<(), Self::Error>;
@@ -175,7 +201,13 @@ pub type WindowEventHandler = Box<dyn FnMut(WindowEvent) + 'static>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentEvent {
-    FaviconLoaded { tab_id: TabId, generation: u64, page_url: String, icon_url: String, png: Vec<u8> },
+    FaviconLoaded {
+        tab_id: TabId,
+        generation: u64,
+        page_url: String,
+        icon_url: String,
+        png: Vec<u8>,
+    },
     UrlChanged {
         tab_id: TabId,
         generation: u64,
@@ -209,6 +241,7 @@ pub enum ContentEvent {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowEvent {
+    LiveResize,
     Resized { width: u32, height: u32 },
 }
 
@@ -276,6 +309,24 @@ enum UiShortcutAction {
     ToggleFocus,
     RestoreCompleted,
     ToggleSplit,
+    NewPage,
+    Commands,
+    Find,
+    History,
+    ToggleSidebar,
+    ToggleTools,
+    CopyLink,
+    Move,
+    NewWorkspace,
+    Back,
+    Forward,
+    DoneSide,
+    SnoozeSide,
+    SwapSplit,
+    CloseSplit,
+    Settings,
+    Shortcuts,
+    Rename,
 }
 
 #[cfg(target_os = "macos")]
@@ -296,7 +347,25 @@ impl UiShortcutAction {
             Self::SnoozeTab => "snooze_tab",
             Self::ToggleFocus => "toggle_focus",
             Self::RestoreCompleted => "restore_completed",
-            Self::ToggleSplit => "toggle_split",
+            Self::ToggleSplit => "new_side",
+            Self::NewPage => "new_page",
+            Self::Commands => "commands",
+            Self::Find => "find",
+            Self::History => "history",
+            Self::ToggleSidebar => "toggle_left",
+            Self::ToggleTools => "toggle_right",
+            Self::CopyLink => "copy",
+            Self::Move => "move",
+            Self::NewWorkspace => "new_workspace",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::DoneSide => "done_side",
+            Self::SnoozeSide => "snooze_side",
+            Self::SwapSplit => "swap",
+            Self::CloseSplit => "close_split",
+            Self::Settings => "settings",
+            Self::Shortcuts => "keyboard",
+            Self::Rename => "rename",
         }
     }
 }
@@ -371,17 +440,21 @@ thread_local! {
     #[cfg(target_os = "macos")]
     static UI_SHELL_BROWSER: RefCell<*mut cef_browser_t> = const { RefCell::new(std::ptr::null_mut()) };
     #[cfg(target_os = "macos")]
-    static UI_SHELL_BROWSER_IDENTIFIER: Cell<Option<c_int>> = const { Cell::new(None) };
+    static NATIVE_PANELS: Cell<(bool, bool)> = const { Cell::new((true, false)) };
     #[cfg(target_os = "macos")]
-    static ACTIVE_CONTENT_CONTAINER: RefCell<ObjcId> = const { RefCell::new(std::ptr::null_mut()) };
+    static OVERLAY_VISIBLE: Cell<bool> = const { Cell::new(false) };
     #[cfg(target_os = "macos")]
-    static WEBSITE_KEYBINDINGS_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static WEBSITE_KEYBINDINGS_ACTIVE: Cell<bool> = const { Cell::new(true) };
+    #[cfg(target_os = "macos")]
+    static VISIBLE_TABS: Cell<[Option<TabId>; 2]> = const { Cell::new([None, None]) };
     #[cfg(target_os = "macos")]
     static BROWSER_SHORTCUT_BINDINGS: RefCell<BrowserShortcutBindings> = const { RefCell::new(DEFAULT_BROWSER_SHORTCUT_BINDINGS) };
     #[cfg(target_os = "macos")]
     static ACTIVE_CONTENT_BROWSER: RefCell<*mut cef_browser_t> = const { RefCell::new(std::ptr::null_mut()) };
     #[cfg(target_os = "macos")]
     static CONTENT_BROWSERS_BY_TAB: RefCell<HashMap<TabId, RetainedContentBrowser>> = RefCell::new(HashMap::new());
+    #[cfg(target_os = "macos")]
+    static CREATING_TABS: RefCell<HashMap<TabId, u64>> = RefCell::new(HashMap::new());
 }
 
 #[cfg(target_os = "macos")]
@@ -664,9 +737,13 @@ unsafe fn forget_browser_for_tab(tab_id: TabId, generation: u64) {
 }
 
 #[cfg(target_os = "macos")]
+static UI_SHELL_BROWSER_IDENTIFIER: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
 unsafe fn set_ui_shell_browser(browser: *mut cef_browser_t) {
     let identifier = cef_browser_identifier(browser);
-    UI_SHELL_BROWSER_IDENTIFIER.with(|slot| slot.set(identifier));
+    UI_SHELL_BROWSER_IDENTIFIER.store(identifier.unwrap_or(0), Ordering::Release);
     UI_SHELL_BROWSER.with(|slot| {
         let mut current = slot.borrow_mut();
         if *current == browser {
@@ -706,7 +783,7 @@ unsafe fn ui_shell_browser_matches(browser: *mut cef_browser_t) -> bool {
     let Some(identifier) = cef_browser_identifier(browser) else {
         return false;
     };
-    UI_SHELL_BROWSER_IDENTIFIER.with(|slot| slot.get() == Some(identifier))
+    identifier > 0 && UI_SHELL_BROWSER_IDENTIFIER.load(Ordering::Acquire) == identifier
 }
 
 #[cfg(target_os = "macos")]
@@ -815,49 +892,10 @@ fn keybinding_matches_event(binding: Keybinding, event: &cef_key_event_t_switchb
     let has_meta = (event.modifiers & CEF_EVENTFLAG_COMMAND_DOWN) != 0;
     let has_alt = (event.modifiers & CEF_EVENTFLAG_ALT_DOWN) != 0;
     let has_shift = (event.modifiers & CEF_EVENTFLAG_SHIFT_DOWN) != 0;
-    let has_primary = has_ctrl || has_meta;
-
-    if binding.modifiers.mod_key {
-        if !has_primary {
-            return false;
-        }
-    } else if has_primary {
-        return false;
-    }
-
-    if binding.modifiers.ctrl {
-        if !has_ctrl {
-            return false;
-        }
-    } else if !binding.modifiers.mod_key && has_ctrl {
-        return false;
-    }
-
-    if binding.modifiers.meta {
-        if !has_meta {
-            return false;
-        }
-    } else if !binding.modifiers.mod_key && has_meta {
-        return false;
-    }
-
-    if binding.modifiers.alt {
-        if !has_alt {
-            return false;
-        }
-    } else if has_alt {
-        return false;
-    }
-
-    if binding.modifiers.shift {
-        if !has_shift {
-            return false;
-        }
-    } else if has_shift {
-        return false;
-    }
-
-    true
+    (binding.modifiers.mod_key || binding.modifiers.meta) == has_meta
+        && binding.modifiers.ctrl == has_ctrl
+        && binding.modifiers.alt == has_alt
+        && binding.modifiers.shift == has_shift
 }
 
 #[cfg(target_os = "macos")]
@@ -909,8 +947,29 @@ fn fallback_shortcut_action(event: &cef_key_event_t_switchboard) -> Option<UiSho
             | CEF_EVENTFLAG_CONTROL_DOWN
             | CEF_EVENTFLAG_ALT_DOWN
             | CEF_EVENTFLAG_COMMAND_DOWN);
-    if modifiers == CEF_EVENTFLAG_COMMAND_DOWN && token == KeyToken::Character('r') {
-        return Some(UiShortcutAction::Reload);
+    if modifiers == CEF_EVENTFLAG_COMMAND_DOWN {
+        let action = match token {
+            KeyToken::Character('r') => Some(UiShortcutAction::Reload),
+            KeyToken::Character('k') => Some(UiShortcutAction::Commands),
+            KeyToken::Character('t') => Some(UiShortcutAction::NewPage),
+            KeyToken::Character('f') => Some(UiShortcutAction::Find),
+            KeyToken::Character('y') => Some(UiShortcutAction::History),
+            KeyToken::Character('s') => Some(UiShortcutAction::ToggleSidebar),
+            KeyToken::Character(',') => Some(UiShortcutAction::Settings),
+            KeyToken::Character('[') => Some(UiShortcutAction::Back),
+            KeyToken::Character(']') => Some(UiShortcutAction::Forward),
+            _ => None,
+        };
+        if action.is_some() {
+            return action;
+        }
+    }
+    if modifiers == CEF_EVENTFLAG_COMMAND_DOWN | CEF_EVENTFLAG_SHIFT_DOWN {
+        match token {
+            KeyToken::Character('t') => return Some(UiShortcutAction::RestoreCompleted),
+            KeyToken::Character('s') => return Some(UiShortcutAction::ToggleTools),
+            _ => {}
+        }
     }
     let bindings = browser_shortcut_bindings();
     if keybinding_matches_event(bindings.command_palette, event) {
@@ -925,8 +984,16 @@ fn fallback_shortcut_action(event: &cef_key_event_t_switchboard) -> Option<UiSho
     if keybinding_matches_event(bindings.toggle_devtools, event) {
         return Some(UiShortcutAction::ToggleDevTools);
     }
-    if modifiers == CEF_EVENTFLAG_SHIFT_DOWN && token == KeyToken::Space {
-        return Some(UiShortcutAction::ToggleSplit);
+    if modifiers == CEF_EVENTFLAG_SHIFT_DOWN {
+        return match token {
+            KeyToken::Space => Some(UiShortcutAction::ToggleSplit),
+            KeyToken::Character('d') => Some(UiShortcutAction::DoneSide),
+            KeyToken::Character('h') => Some(UiShortcutAction::SnoozeSide),
+            KeyToken::Character('x') => Some(UiShortcutAction::SwapSplit),
+            KeyToken::Character('w') => Some(UiShortcutAction::CloseSplit),
+            KeyToken::Character('?') => Some(UiShortcutAction::Shortcuts),
+            _ => None,
+        };
     }
     if modifiers != 0 {
         return None;
@@ -936,7 +1003,13 @@ fn fallback_shortcut_action(event: &cef_key_event_t_switchboard) -> Option<UiSho
         KeyToken::Character('i') => Some(UiShortcutAction::EnterInsertMode),
         KeyToken::Character('j') => Some(UiShortcutAction::NextTab),
         KeyToken::Character('k') => Some(UiShortcutAction::PreviousTab),
-        KeyToken::Character('w') => Some(UiShortcutAction::NextWorkspace),
+        KeyToken::Character('w') => Some(UiShortcutAction::NewWorkspace),
+        KeyToken::Character('n') => Some(UiShortcutAction::NextWorkspace),
+        KeyToken::Character('l') => Some(UiShortcutAction::CopyLink),
+        KeyToken::Character('m') => Some(UiShortcutAction::Move),
+        KeyToken::Character('e') => Some(UiShortcutAction::Rename),
+        KeyToken::Character('[') => Some(UiShortcutAction::Back),
+        KeyToken::Character(']') => Some(UiShortcutAction::Forward),
         KeyToken::Character('d') => Some(UiShortcutAction::CompleteTab),
         KeyToken::Character('h') => Some(UiShortcutAction::SnoozeTab),
         KeyToken::Character('f') => Some(UiShortcutAction::ToggleFocus),
@@ -952,6 +1025,22 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction) -> bool {
         return false;
     }
     unsafe {
+        if matches!(
+            action,
+            UiShortcutAction::CommandPalette
+                | UiShortcutAction::FocusNavigation
+                | UiShortcutAction::NewPage
+                | UiShortcutAction::Commands
+                | UiShortcutAction::Find
+                | UiShortcutAction::ToggleSplit
+                | UiShortcutAction::History
+                | UiShortcutAction::CopyLink
+                | UiShortcutAction::NewWorkspace
+                | UiShortcutAction::Settings
+                | UiShortcutAction::Rename
+        ) {
+            focus_browser(browser);
+        }
         let Some(get_main_frame) = (*browser).get_main_frame else {
             return false;
         };
@@ -959,6 +1048,7 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction) -> bool {
         if frame.is_null() {
             return false;
         }
+        let _frame_ref = CefReturnedRef(frame.cast());
         let Some(execute_js) = (*frame).execute_java_script else {
             return false;
         };
@@ -975,6 +1065,57 @@ fn dispatch_ui_shortcut_action(action: UiShortcutAction) -> bool {
     true
 }
 
+/// CEF returns a reference from GetHost and GetMainFrame even for short-lived calls.
+#[cfg(target_os = "macos")]
+struct CefReturnedRef(*mut cef_base_ref_counted_t);
+
+#[cfg(target_os = "macos")]
+impl Drop for CefReturnedRef {
+    fn drop(&mut self) {
+        unsafe {
+            if let Some(release) = (*self.0).release {
+                release(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn with_browser_host(
+    browser: *mut cef_browser_t,
+    operation: impl FnOnce(*mut cef_browser_host_t),
+) {
+    if browser.is_null() {
+        return;
+    }
+    let Some(get_host) = (*browser).get_host else {
+        return;
+    };
+    let host = get_host(browser);
+    if !host.is_null() {
+        let _host_ref = CefReturnedRef(host.cast());
+        operation(host);
+    }
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn focus_browser(browser: *mut cef_browser_t) {
+    with_browser_host(browser, |host| {
+        if let Some(focus) = (*host).set_focus {
+            focus(host, 1);
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn set_browser_muted(browser: *mut cef_browser_t, muted: bool) {
+    with_browser_host(browser, |host| {
+        if let Some(set_muted) = (*host).set_audio_muted {
+            set_muted(host, i32::from(muted));
+        }
+    });
+}
+
 #[cfg(target_os = "macos")]
 fn set_ui_view_handles(root_view: ObjcId, ui_view: ObjcId) {
     UI_ROOT_VIEW.with(|slot| {
@@ -986,115 +1127,102 @@ fn set_ui_view_handles(root_view: ObjcId, ui_view: ObjcId) {
 }
 
 #[cfg(target_os = "macos")]
-fn set_ui_overlay_visible(visible: bool) -> Result<(), HostError> {
-    let root_view = UI_ROOT_VIEW.with(|slot| *slot.borrow());
-    let ui_view = UI_SHELL_VIEW.with(|slot| *slot.borrow());
-    if root_view == NIL || ui_view == NIL {
+fn set_ui_overlay(bounds: Option<crate::bridge::OverlayRect>) -> Result<(), HostError> {
+    let root = UI_ROOT_VIEW.with(|slot| *slot.borrow());
+    let ui = UI_SHELL_VIEW.with(|slot| *slot.borrow());
+    if root == NIL || ui == NIL {
         return Ok(());
     }
+    let was_visible = OVERLAY_VISIBLE.with(|visible| visible.replace(bounds.is_some()));
     unsafe {
-        msg_send_void_id_i64_id(
-            root_view,
-            selector("addSubview:positioned:relativeTo:")?,
-            ui_view,
-            if visible { 1 } else { -1 },
-            NIL,
-        );
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn set_website_keybindings_active(active: bool) -> Result<(), HostError> {
-    let changed = WEBSITE_KEYBINDINGS_ACTIVE.with(|slot| {
-        if slot.get() == active {
-            false
-        } else {
-            slot.set(active);
-            true
-        }
-    });
-    if !changed {
-        return Ok(());
-    }
-    let container = ACTIVE_CONTENT_CONTAINER.with(|slot| *slot.borrow());
-    if container == NIL {
-        return Ok(());
-    }
-    apply_content_keybindings_border(container, active)
-}
-
-#[cfg(target_os = "macos")]
-fn set_active_content_container(container: ObjcId) -> Result<(), HostError> {
-    let previous = ACTIVE_CONTENT_CONTAINER.with(|slot| {
-        let mut slot_ref = slot.borrow_mut();
-        let previous = *slot_ref;
-        *slot_ref = container;
-        previous
-    });
-    if previous == container {
-        return Ok(());
-    }
-    if previous != NIL {
-        apply_content_keybindings_border(previous, false)?;
-    }
-    if container != NIL {
-        let active = WEBSITE_KEYBINDINGS_ACTIVE.with(|slot| slot.get());
-        apply_content_keybindings_border(container, active)?;
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn clear_active_content_container_if_matches(container: ObjcId) -> Result<(), HostError> {
-    let is_active = ACTIVE_CONTENT_CONTAINER.with(|slot| *slot.borrow() == container);
-    if !is_active {
-        return Ok(());
-    }
-    set_active_content_container(NIL)
-}
-
-#[cfg(target_os = "macos")]
-fn apply_content_keybindings_border(container: ObjcId, active: bool) -> Result<(), HostError> {
-    if container == NIL {
-        return Ok(());
-    }
-    unsafe {
-        msg_send_void_bool(container, selector("setWantsLayer:")?, YES);
-        let layer = msg_send_id(container, selector("layer")?);
-        if layer == NIL {
-            return Ok(());
-        }
-        msg_send_void_bool(
-            layer,
-            selector("setMasksToBounds:")?,
-            YES,
-        );
-        msg_send_void_f64(
-            layer,
-            selector("setCornerRadius:")?,
-            if NATIVE_FOCUS_MODE.with(Cell::get) { 0.0 } else { WEBSITE_KEYBINDINGS_BORDER_RADIUS_PX },
-        );
-        msg_send_void_f64(
-            layer,
-            selector("setBorderWidth:")?,
-            if active {
-                WEBSITE_KEYBINDINGS_BORDER_WIDTH_PX
-            } else {
-                0.0
-            },
-        );
-        if active {
-            let ns_color = objc_class("NSColor")?;
-            let border_color = msg_send_id(ns_color, selector("systemPurpleColor")?);
-            if border_color != NIL {
-                let cg_color = msg_send_id(border_color, selector("CGColor")?);
-                if cg_color != NIL {
-                    msg_send_void_id(layer, selector("setBorderColor:")?, cg_color);
-                }
+        let layer = msg_send_id(ui, selector("layer")?);
+        if let Some(rect) = bounds {
+            // Windowed CEF surfaces are opaque. Mask the UI layer to the shell and
+            // popover instead of taking a screenshot or reading the webpage pixels.
+            let frame = msg_send_rect(ui, selector("bounds")?);
+            let mask = msg_send_id(objc_class("CALayer")?, selector("layer")?);
+            let black = msg_send_id(objc_class("NSColor")?, selector("blackColor")?);
+            let opaque = msg_send_id(black, selector("CGColor")?);
+            msg_send_void_rect(mask, selector("setFrame:")?, frame);
+            if rect.dim {
+                let send: unsafe extern "C" fn(ObjcId, ObjcSel, f64) -> ObjcId =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let shade = send(black, selector("colorWithAlphaComponent:")?, 0.38);
+                let color = msg_send_id(shade, selector("CGColor")?);
+                msg_send_void_id(mask, selector("setBackgroundColor:")?, color);
             }
+            let add =
+                |x: f64, y: f64, width: f64, height: f64, radius: f64| -> Result<(), HostError> {
+                    if width <= 0.0 || height <= 0.0 {
+                        return Ok(());
+                    }
+                    let block = msg_send_id(objc_class("CALayer")?, selector("layer")?);
+                    msg_send_void_rect(
+                        block,
+                        selector("setFrame:")?,
+                        NSRect {
+                            origin: NSPoint { x, y },
+                            size: NSSize { width, height },
+                        },
+                    );
+                    msg_send_void_f64(block, selector("setCornerRadius:")?, radius);
+                    msg_send_void_id(block, selector("setBackgroundColor:")?, opaque);
+                    msg_send_void_id(mask, selector("addSublayer:")?, block);
+                    Ok(())
+                };
+            let (width, height) = (frame.size.width, frame.size.height);
+            if !NATIVE_FOCUS_MODE.with(Cell::get) {
+                let web = content_container_frame(root)?;
+                let right = web.origin.x + web.size.width;
+                let top = web.origin.y + web.size.height;
+                add(0.0, top, width, height - top, 0.0)?;
+                add(0.0, 0.0, width, web.origin.y, 0.0)?;
+                add(0.0, 0.0, web.origin.x, height, 0.0)?;
+                add(right, 0.0, width - right, height, 0.0)?;
+            }
+            add(
+                f64::from(rect.x),
+                height - f64::from(rect.y) - f64::from(rect.height),
+                f64::from(rect.width),
+                f64::from(rect.height),
+                if rect.dim { 14.0 } else { 10.0 },
+            )?;
+            msg_send_void_id(layer, selector("setMask:")?, mask);
+            if !was_visible {
+                msg_send_void_id_i64_id(
+                    root,
+                    selector("addSubview:positioned:relativeTo:")?,
+                    ui,
+                    1,
+                    NIL,
+                );
+                focus_browser(ui_shell_browser());
+            }
+        } else {
+            msg_send_void_id_i64_id(
+                root,
+                selector("addSubview:positioned:relativeTo:")?,
+                ui,
+                -1,
+                NIL,
+            );
+            msg_send_void_id(layer, selector("setMask:")?, NIL);
         }
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn clip_content(container: ObjcId) -> Result<(), HostError> {
+    msg_send_void_bool(container, selector("setWantsLayer:")?, YES);
+    let layer = msg_send_id(container, selector("layer")?);
+    msg_send_void_bool(layer, selector("setMasksToBounds:")?, YES);
+    let radius = if NATIVE_FOCUS_MODE.with(Cell::get) {
+        0.0
+    } else {
+        8.0
+    };
+    msg_send_void_f64(layer, selector("setCornerRadius:")?, radius);
     Ok(())
 }
 
@@ -1278,13 +1406,13 @@ use switchboard_cef_sys::generated::{CEF_API_VERSION, CEF_VERSION};
 use switchboard_cef_sys::loader::{CefLibrary, CefSandboxContext};
 #[cfg(target_os = "macos")]
 use switchboard_cef_sys::raw::{
-    cef_app_t, cef_base_ref_counted_t, cef_browser_host_create_browser_fn, cef_browser_settings_t,
-    cef_browser_t, cef_callback_t, cef_client_t, cef_dictionary_value_t, cef_display_handler_t,
-    cef_errorcode_t, cef_frame_t, cef_keyboard_handler_t, cef_life_span_handler_t,
-    cef_load_handler_t, cef_main_args_t, cef_popup_features_t, cef_rect_t,
-    cef_request_context_settings_t, cef_request_context_t, cef_request_t, cef_resource_handler_t,
-    cef_response_t, cef_scheme_handler_factory_t, cef_scheme_registrar_t, cef_settings_t,
-    cef_string_t, cef_string_utf16_t, cef_transition_type_t, cef_window_info_t,
+    cef_app_t, cef_base_ref_counted_t, cef_browser_host_create_browser_fn, cef_browser_host_t,
+    cef_browser_settings_t, cef_browser_t, cef_callback_t, cef_client_t, cef_dictionary_value_t,
+    cef_display_handler_t, cef_errorcode_t, cef_frame_t, cef_keyboard_handler_t,
+    cef_life_span_handler_t, cef_load_handler_t, cef_main_args_t, cef_popup_features_t, cef_rect_t,
+    cef_request_context_settings_t, cef_request_context_t, cef_request_handler_t, cef_request_t,
+    cef_resource_handler_t, cef_response_t, cef_scheme_handler_factory_t, cef_scheme_registrar_t,
+    cef_settings_t, cef_string_t, cef_string_utf16_t, cef_transition_type_t, cef_window_info_t,
     cef_window_open_disposition_t, CEF_RUNTIME_STYLE_ALLOY, CEF_SCHEME_OPTION_CORS_ENABLED,
     CEF_SCHEME_OPTION_DISPLAY_ISOLATED, CEF_SCHEME_OPTION_FETCH_ENABLED, CEF_SCHEME_OPTION_SECURE,
     CEF_SCHEME_OPTION_STANDARD,
@@ -1315,9 +1443,11 @@ fn is_exact_ui_url(url: &str) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-const UI_TOP_HEIGHT: f64 = 44.0;
+const UI_TOP_HEIGHT: f64 = 40.0;
 #[cfg(target_os = "macos")]
-const UI_LEFT_WIDTH: f64 = 240.0;
+const UI_LEFT_WIDTH: f64 = 218.0;
+#[cfg(target_os = "macos")]
+const UI_RIGHT_WIDTH: f64 = 318.0;
 #[cfg(target_os = "macos")]
 const CONTENT_GAP: f64 = 8.0;
 #[cfg(target_os = "macos")]
@@ -1390,13 +1520,15 @@ const UI_SHELL_TEMPLATE_HTML: &str = include_str!("ui_shell.html");
 #[cfg(target_os = "macos")]
 const UI_SHELL_CSS: &str = include_str!("ui_shell.css");
 #[cfg(target_os = "macos")]
-const UI_SHELL_JS: &str = include_str!("ui_shell.js");
-#[cfg(target_os = "macos")]
-static UI_SHELL_BODY_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
-#[cfg(target_os = "macos")]
-const WEBSITE_KEYBINDINGS_BORDER_WIDTH_PX: f64 = 2.0;
-#[cfg(target_os = "macos")]
-const WEBSITE_KEYBINDINGS_BORDER_RADIUS_PX: f64 = 10.0;
+const UI_SHELL_JS: &str = concat!(
+    include_str!("ui_shell.js"),
+    "\n",
+    include_str!("ui_search.js"),
+    "\n",
+    include_str!("ui_actions.js"),
+    "\n",
+    include_str!("ui_shortcuts.js"),
+);
 #[cfg(target_os = "macos")]
 thread_local! { static NATIVE_FOCUS_MODE: Cell<bool> = const { Cell::new(false) }; }
 #[cfg(target_os = "macos")]
@@ -1466,6 +1598,7 @@ type CefEventHandleSwitchboard = *mut c_void;
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct cef_key_event_t_switchboard {
+    size: usize,
     type_: CefKeyEventTypeSwitchboard,
     modifiers: u32,
     windows_key_code: c_int,
@@ -1497,18 +1630,6 @@ struct cef_keyboard_handler_t_switchboard {
             os_event: CefEventHandleSwitchboard,
         ) -> c_int,
     >,
-}
-
-#[cfg(target_os = "macos")]
-fn ui_shell_body() -> &'static [u8] {
-    UI_SHELL_BODY_BYTES
-        .get_or_init(|| {
-            UI_SHELL_TEMPLATE_HTML
-                .replace("/* __SWITCHBOARD_UI_SHELL_CSS__ */", UI_SHELL_CSS)
-                .replace("// __SWITCHBOARD_UI_SHELL_JS__", UI_SHELL_JS)
-                .into_bytes()
-        })
-        .as_slice()
 }
 
 #[cfg(target_os = "macos")]
@@ -1670,8 +1791,28 @@ struct SwitchboardUiSchemeFactory {
 struct SwitchboardUiResourceHandler {
     handler: cef_resource_handler_t,
     offset: usize,
-    image: Option<std::sync::Arc<[u8]>>,
+    asset: ShellAsset,
     references: AtomicUsize,
+}
+
+#[cfg(target_os = "macos")]
+enum ShellAsset {
+    Document,
+    Style,
+    Script,
+    Image(std::sync::Arc<[u8]>),
+}
+
+#[cfg(target_os = "macos")]
+impl ShellAsset {
+    fn content(&self) -> (&str, &[u8]) {
+        match self {
+            Self::Document => ("text/html", UI_SHELL_TEMPLATE_HTML.as_bytes()),
+            Self::Style => ("text/css", UI_SHELL_CSS.as_bytes()),
+            Self::Script => ("text/javascript", UI_SHELL_JS.as_bytes()),
+            Self::Image(png) => ("image/png", png),
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1682,9 +1823,17 @@ static FAVICON_DOWNLOAD_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FAVICON_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn favicon_asset_id(url: &str) -> Option<(ProfileId, u64)> {
-    let path = url.strip_prefix("app://ui/favicon/")?.strip_suffix(".png")?;
+    let path = url
+        .strip_prefix("app://ui/favicon/")?
+        .strip_suffix(".png")?;
     let (profile, id) = path.split_once('/')?;
-    if profile.is_empty() || id.is_empty() || !profile.bytes().all(|v| v.is_ascii_digit()) || !id.bytes().all(|v| v.is_ascii_digit()) { return None; }
+    if profile.is_empty()
+        || id.is_empty()
+        || !profile.bytes().all(|v| v.is_ascii_digit())
+        || !id.bytes().all(|v| v.is_ascii_digit())
+    {
+        return None;
+    }
     let profile = profile.parse::<u64>().ok()?;
     let id = id.parse::<u64>().ok()?;
     (profile > 0 && id > 0).then_some((ProfileId(profile), id))
@@ -1692,13 +1841,18 @@ fn favicon_asset_id(url: &str) -> Option<(ProfileId, u64)> {
 
 #[cfg(target_os = "macos")]
 fn favicon_assets() -> &'static Mutex<std::collections::BTreeMap<u64, switchboard_core::Favicon>> {
-    static ASSETS: OnceLock<Mutex<std::collections::BTreeMap<u64, switchboard_core::Favicon>>> = OnceLock::new();
+    static ASSETS: OnceLock<Mutex<std::collections::BTreeMap<u64, switchboard_core::Favicon>>> =
+        OnceLock::new();
     ASSETS.get_or_init(Default::default)
 }
 
 #[cfg(target_os = "macos")]
 #[derive(Default)]
-struct FaviconRequestState { page_url: String, icon_url: String, token: u64 }
+struct FaviconRequestState {
+    page_url: String,
+    icon_url: String,
+    token: u64,
+}
 #[cfg(target_os = "macos")]
 fn favicon_requests() -> &'static Mutex<HashMap<(TabId, u64), FaviconRequestState>> {
     static REQUESTS: OnceLock<Mutex<HashMap<(TabId, u64), FaviconRequestState>>> = OnceLock::new();
@@ -1706,26 +1860,42 @@ fn favicon_requests() -> &'static Mutex<HashMap<(TabId, u64), FaviconRequestStat
 }
 #[cfg(target_os = "macos")]
 fn invalidate_favicon_request(tab_id: TabId, generation: u64, page_url: Option<String>) {
-    let mut requests = favicon_requests().lock().unwrap_or_else(|error| error.into_inner());
+    let mut requests = favicon_requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let state = requests.entry((tab_id, generation)).or_default();
     state.token = FAVICON_TOKEN.fetch_add(1, Ordering::Relaxed);
     state.icon_url.clear();
-    if let Some(url) = page_url { state.page_url = url; }
+    if let Some(url) = page_url {
+        state.page_url = url;
+    }
 }
 #[cfg(target_os = "macos")]
 fn favicon_request_current(tab_id: TabId, generation: u64, token: u64) -> bool {
-    favicon_requests().lock().unwrap_or_else(|error| error.into_inner()).get(&(tab_id, generation)).is_some_and(|state| state.token == token)
+    favicon_requests()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(&(tab_id, generation))
+        .is_some_and(|state| state.token == token)
 }
 
 #[cfg(target_os = "macos")]
 unsafe fn request_string(request: *mut cef_request_t, method: bool) -> Option<String> {
     use switchboard_cef_sys::favicon::CefRequestPrefix;
     let api = FAVICON_CEF_API.get()?;
-    if request.is_null() { return None; }
+    if request.is_null() {
+        return None;
+    }
     let prefix = &*(request as *const CefRequestPrefix);
-    let value = if method { prefix.get_method?(request) } else { prefix.get_url?(request) };
-    if value.is_null() { return None; }
-    let result = ((*value).length <= 2048).then(|| cef_string_to_owned(value));
+    let value = if method {
+        prefix.get_method?(request)
+    } else {
+        prefix.get_url?(request)
+    };
+    if value.is_null() {
+        return None;
+    }
+    let result = ((*value).length <= 16_384).then(|| cef_string_to_owned(value));
     (api.cef_string_userfree_utf16_free)(value);
     result
 }
@@ -1734,19 +1904,103 @@ unsafe fn request_string(request: *mut cef_request_t, method: bool) -> Option<St
 macro_rules! owned_cef_callbacks {
     ($ty:ty, $add:ident, $release:ident, $one:ident, $any:ident) => {
         unsafe extern "C" fn $add(base: *mut cef_base_ref_counted_t) {
-            (*(base as *mut $ty)).references.fetch_add(1, Ordering::Relaxed);
+            (*(base as *mut $ty))
+                .references
+                .fetch_add(1, Ordering::Relaxed);
         }
         unsafe extern "C" fn $release(base: *mut cef_base_ref_counted_t) -> c_int {
-            if (*(base as *mut $ty)).references.fetch_sub(1, Ordering::AcqRel) == 1 {
-                drop(Box::from_raw(base as *mut $ty)); 1
-            } else { 0 }
+            if (*(base as *mut $ty))
+                .references
+                .fetch_sub(1, Ordering::AcqRel)
+                == 1
+            {
+                drop(Box::from_raw(base as *mut $ty));
+                1
+            } else {
+                0
+            }
         }
-        unsafe extern "C" fn $one(base: *mut cef_base_ref_counted_t) -> c_int { i32::from((*(base as *mut $ty)).references.load(Ordering::Acquire) == 1) }
-        unsafe extern "C" fn $any(base: *mut cef_base_ref_counted_t) -> c_int { i32::from((*(base as *mut $ty)).references.load(Ordering::Acquire) > 0) }
-    }
+        unsafe extern "C" fn $one(base: *mut cef_base_ref_counted_t) -> c_int {
+            i32::from((*(base as *mut $ty)).references.load(Ordering::Acquire) == 1)
+        }
+        unsafe extern "C" fn $any(base: *mut cef_base_ref_counted_t) -> c_int {
+            i32::from((*(base as *mut $ty)).references.load(Ordering::Acquire) > 0)
+        }
+    };
 }
 #[cfg(target_os = "macos")]
-owned_cef_callbacks!(SwitchboardUiResourceHandler, resource_add_ref, resource_release, resource_one_ref, resource_any_ref);
+owned_cef_callbacks!(
+    SwitchboardUiResourceHandler,
+    resource_add_ref,
+    resource_release,
+    resource_one_ref,
+    resource_any_ref
+);
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct NavigationGuard {
+    handler: cef_request_handler_t,
+    references: AtomicUsize,
+    ui: bool,
+}
+
+#[cfg(target_os = "macos")]
+owned_cef_callbacks!(
+    NavigationGuard,
+    nav_add_ref,
+    nav_release,
+    nav_one_ref,
+    nav_any_ref
+);
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn before_browse(
+    this: *mut cef_request_handler_t,
+    _browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
+    request: *mut cef_request_t,
+    _gesture: c_int,
+    _redirect: c_int,
+) -> c_int {
+    if this.is_null() || frame.is_null() {
+        return 1;
+    }
+    let Some(url) = request_string(request, false) else {
+        return 1;
+    };
+    let main = cef_frame_is_main(frame);
+    if (*(this as *mut NavigationGuard)).ui {
+        return i32::from(!main || !is_exact_ui_url(&url));
+    }
+    // Subframes, including Chromium's PDF viewer, never gain scheme access.
+    let privileged = url
+        .split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("app"));
+    i32::from(privileged || (main && !crate::search::allowed_content_url(&url)))
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn navigation_guard<const UI: bool>(
+    _client: *mut cef_client_t,
+) -> *mut cef_request_handler_t {
+    Box::into_raw(Box::new(NavigationGuard {
+        handler: cef_request_handler_t {
+            base: cef_base_ref_counted_t {
+                size: size_of::<cef_request_handler_t>(),
+                add_ref: Some(nav_add_ref),
+                release: Some(nav_release),
+                has_one_ref: Some(nav_one_ref),
+                has_at_least_one_ref: Some(nav_any_ref),
+            },
+            on_before_browse: Some(before_browse),
+            unused: [None; 10],
+        },
+        ui: UI,
+        references: AtomicUsize::new(1),
+    }))
+    .cast()
+}
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -1763,11 +2017,19 @@ struct FaviconDownload {
 #[cfg(target_os = "macos")]
 impl Drop for FaviconDownload {
     fn drop(&mut self) {
-        if !self.completed.swap(true, Ordering::AcqRel) { FAVICON_DOWNLOAD_COUNT.fetch_sub(1, Ordering::AcqRel); }
+        if !self.completed.swap(true, Ordering::AcqRel) {
+            FAVICON_DOWNLOAD_COUNT.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 #[cfg(target_os = "macos")]
-owned_cef_callbacks!(FaviconDownload, favicon_add_ref, favicon_release, favicon_one_ref, favicon_any_ref);
+owned_cef_callbacks!(
+    FaviconDownload,
+    favicon_add_ref,
+    favicon_release,
+    favicon_one_ref,
+    favicon_any_ref
+);
 
 #[cfg(target_os = "macos")]
 struct DownloadedImage(*mut switchboard_cef_sys::favicon::cef_image_t);
@@ -1776,7 +2038,9 @@ impl Drop for DownloadedImage {
     fn drop(&mut self) {
         unsafe {
             if !self.0.is_null() {
-                if let Some(release) = (*self.0).base.release { release(&mut (*self.0).base); }
+                if let Some(release) = (*self.0).base.release {
+                    release(&mut (*self.0).base);
+                }
             }
         }
     }
@@ -1784,94 +2048,219 @@ impl Drop for DownloadedImage {
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn deliver_favicon(context: *mut c_void) {
-    let (tab_id, generation, token, event) = *Box::from_raw(context as *mut (TabId, u64, u64, ContentEvent));
-    if favicon_request_current(tab_id, generation, token) { emit_content_event(event); }
+    let (tab_id, generation, token, event) =
+        *Box::from_raw(context as *mut (TabId, u64, u64, ContentEvent));
+    if favicon_request_current(tab_id, generation, token) {
+        emit_content_event(event);
+    }
 }
 #[cfg(target_os = "macos")]
-fn defer_favicon(tab_id: TabId, generation: u64, token: u64, page_url: String, icon_url: String, png: Vec<u8>) {
-    let event = ContentEvent::FaviconLoaded { tab_id, generation, page_url, icon_url, png };
+fn defer_favicon(
+    tab_id: TabId,
+    generation: u64,
+    token: u64,
+    page_url: String,
+    icon_url: String,
+    png: Vec<u8>,
+) {
+    let event = ContentEvent::FaviconLoaded {
+        tab_id,
+        generation,
+        page_url,
+        icon_url,
+        png,
+    };
     let context = Box::into_raw(Box::new((tab_id, generation, token, event))).cast::<c_void>();
-    unsafe { dispatch_async_f(std::ptr::addr_of!(_dispatch_main_q).cast::<c_void>().cast_mut(), context, deliver_favicon); }
+    unsafe {
+        dispatch_async_f(
+            std::ptr::addr_of!(_dispatch_main_q)
+                .cast::<c_void>()
+                .cast_mut(),
+            context,
+            deliver_favicon,
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn favicon_download_finished(callback: *mut switchboard_cef_sys::favicon::cef_download_image_callback_t, _url: *const cef_string_t, status: c_int, image: *mut switchboard_cef_sys::favicon::cef_image_t) {
+unsafe extern "C" fn favicon_download_finished(
+    callback: *mut switchboard_cef_sys::favicon::cef_download_image_callback_t,
+    _url: *const cef_string_t,
+    status: c_int,
+    image: *mut switchboard_cef_sys::favicon::cef_image_t,
+) {
     // The generated CEF wrapper transfers an image reference to this callback.
     let _image_reference = DownloadedImage(image);
     let this = &*(callback as *mut FaviconDownload);
-    if this.completed.swap(true, Ordering::AcqRel) { return; }
+    if this.completed.swap(true, Ordering::AcqRel) {
+        return;
+    }
     FAVICON_DOWNLOAD_COUNT.fetch_sub(1, Ordering::AcqRel);
-    if image.is_null() || !(200..300).contains(&status) || !favicon_request_current(this.tab_id, this.generation, this.token) { return; }
-    let Some(export) = (*image).get_as_png else { return; };
+    if image.is_null()
+        || !(200..300).contains(&status)
+        || !favicon_request_current(this.tab_id, this.generation, this.token)
+    {
+        return;
+    }
+    let Some(export) = (*image).get_as_png else {
+        return;
+    };
     let (mut width, mut height) = (0, 0);
     let binary = export(image, 2.0, 1, &mut width, &mut height);
-    if binary.is_null() { return; }
+    if binary.is_null() {
+        return;
+    }
     let mut png = Vec::new();
     if (1..=64).contains(&width) && (1..=64).contains(&height) {
         if let (Some(size), Some(read)) = ((*binary).get_size, (*binary).get_data) {
             let length = size(binary);
             if length > 0 && length <= switchboard_core::favicon::MAX_FAVICON_BYTES {
                 png.resize(length, 0);
-                if read(binary, png.as_mut_ptr().cast(), length, 0) != length { png.clear(); }
+                if read(binary, png.as_mut_ptr().cast(), length, 0) != length {
+                    png.clear();
+                }
             }
         }
     }
-    if let Some(release) = (*binary).base.release { release(&mut (*binary).base); }
+    if let Some(release) = (*binary).base.release {
+        release(&mut (*binary).base);
+    }
     if switchboard_core::favicon::valid_favicon_png(&png) {
-        defer_favicon(this.tab_id, this.generation, this.token, this.page_url.clone(), this.icon_url.clone(), png);
+        defer_favicon(
+            this.tab_id,
+            this.generation,
+            this.token,
+            this.page_url.clone(),
+            this.icon_url.clone(),
+            png,
+        );
     }
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_content_on_favicon(handler: *mut cef_display_handler_t, browser: *mut cef_browser_t, urls: switchboard_cef_sys::raw::cef_string_list_t) {
-    if handler.is_null() || urls.is_null() { return; }
+unsafe extern "C" fn switchboard_content_on_favicon(
+    handler: *mut cef_display_handler_t,
+    browser: *mut cef_browser_t,
+    urls: switchboard_cef_sys::raw::cef_string_list_t,
+) {
+    if handler.is_null() || urls.is_null() {
+        return;
+    }
     let this = &*(handler as *mut SwitchboardContentDisplayHandler);
-    if !remember_browser_for_tab(this.tab_id, this.generation, browser) { return; }
-    let Some(api) = FAVICON_CEF_API.get() else { return; };
+    if !remember_browser_for_tab(this.tab_id, this.generation, browser) {
+        return;
+    }
+    let Some(api) = FAVICON_CEF_API.get() else {
+        return;
+    };
     let mut icon_url = None;
     for index in 0..(api.cef_string_list_size)(urls).min(8) {
-        let mut value = cef_string_t { str_: std::ptr::null_mut(), length: 0, dtor: None };
+        let mut value = cef_string_t {
+            str_: std::ptr::null_mut(),
+            length: 0,
+            dtor: None,
+        };
         if (api.cef_string_list_value)(urls, index, &mut value) != 0 && value.length <= 4096 {
             let url = cef_string_to_owned(&value);
-            if url.starts_with("https://") || url.starts_with("http://") { icon_url = Some(url); }
+            if url.starts_with("https://") || url.starts_with("http://") {
+                icon_url = Some(url);
+            }
         }
         (api.cef_string_utf16_clear)(&mut value);
-        if icon_url.is_some() { break; }
+        if icon_url.is_some() {
+            break;
+        }
     }
-    let Some(icon_url) = icon_url else { return; };
+    let Some(icon_url) = icon_url else {
+        return;
+    };
     let (page_url, token) = {
-        let mut requests = favicon_requests().lock().unwrap_or_else(|error| error.into_inner());
-        let Some(state) = requests.get_mut(&(this.tab_id, this.generation)) else { return; };
-        if state.page_url.is_empty() || state.page_url.len() > 8192 || state.icon_url == icon_url { return; }
+        let mut requests = favicon_requests()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(state) = requests.get_mut(&(this.tab_id, this.generation)) else {
+            return;
+        };
+        if state.page_url.is_empty() || state.page_url.len() > 8192 || state.icon_url == icon_url {
+            return;
+        }
         state.icon_url = icon_url.clone();
         state.token = FAVICON_TOKEN.fetch_add(1, Ordering::Relaxed);
         (state.page_url.clone(), state.token)
     };
-    let cached = favicon_assets().lock().unwrap_or_else(|error| error.into_inner()).values().find(|icon| icon.profile_id == this.profile_id && icon.page_url == switchboard_core::favicon::page_key(&page_url) && icon.icon_url == icon_url).map(|icon| icon.png.clone());
+    let cached = favicon_assets()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .values()
+        .find(|icon| {
+            icon.profile_id == this.profile_id
+                && icon.page_url == switchboard_core::favicon::page_key(&page_url)
+                && icon.icon_url == icon_url
+        })
+        .map(|icon| icon.png.clone());
     if let Some(png) = cached {
-        defer_favicon(this.tab_id, this.generation, token, page_url, icon_url, png.to_vec()); return;
+        defer_favicon(
+            this.tab_id,
+            this.generation,
+            token,
+            page_url,
+            icon_url,
+            png.to_vec(),
+        );
+        return;
     }
-    let Some(get_host) = (*browser).get_host else { return; };
-    let host = get_host(browser);
-    if host.is_null() { return; }
-    let Some(download) = (*host).download_image else {
-        if let Some(release) = (*host).base.release { release(&mut (*host).base); } return;
+    let Some(get_host) = (*browser).get_host else {
+        return;
     };
-    if FAVICON_DOWNLOAD_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 10).then_some(n + 1)).is_err() {
-        if let Some(release) = (*host).base.release { release(&mut (*host).base); } return;
+    let host = get_host(browser);
+    if host.is_null() {
+        return;
+    }
+    let Some(download) = (*host).download_image else {
+        if let Some(release) = (*host).base.release {
+            release(&mut (*host).base);
+        }
+        return;
+    };
+    if FAVICON_DOWNLOAD_COUNT
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 10).then_some(n + 1)
+        })
+        .is_err()
+    {
+        if let Some(release) = (*host).base.release {
+            release(&mut (*host).base);
+        }
+        return;
     }
     let callback = Box::into_raw(Box::new(FaviconDownload {
         callback: switchboard_cef_sys::favicon::cef_download_image_callback_t {
-            base: cef_base_ref_counted_t { size: size_of::<switchboard_cef_sys::favicon::cef_download_image_callback_t>(), add_ref: Some(favicon_add_ref), release: Some(favicon_release), has_one_ref: Some(favicon_one_ref), has_at_least_one_ref: Some(favicon_any_ref) },
+            base: cef_base_ref_counted_t {
+                size: size_of::<switchboard_cef_sys::favicon::cef_download_image_callback_t>(),
+                add_ref: Some(favicon_add_ref),
+                release: Some(favicon_release),
+                has_one_ref: Some(favicon_one_ref),
+                has_at_least_one_ref: Some(favicon_any_ref),
+            },
             on_download_image_finished: Some(favicon_download_finished),
         },
-        references: AtomicUsize::new(1), completed: AtomicBool::new(false), tab_id: this.tab_id, generation: this.generation, token, page_url, icon_url: icon_url.clone(),
+        references: AtomicUsize::new(1),
+        completed: AtomicBool::new(false),
+        tab_id: this.tab_id,
+        generation: this.generation,
+        token,
+        page_url,
+        icon_url: icon_url.clone(),
     }));
     // CToCpp::Wrap consumes a transfer reference in addition to our caller reference.
     favicon_add_ref(&mut (*callback).callback.base);
-    with_stack_cef_string(&icon_url, |url| download(host, url, 1, 32, 0, &mut (*callback).callback));
+    with_stack_cef_string(&icon_url, |url| {
+        download(host, url, 1, 32, 0, &mut (*callback).callback)
+    });
     favicon_release(&mut (*callback).callback.base);
-    if let Some(release) = (*host).base.release { release(&mut (*host).base); }
+    if let Some(release) = (*host).base.release {
+        release(&mut (*host).base);
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1935,6 +2324,8 @@ struct SwitchboardLifeSpanHandler {
     tab_id: Option<TabId>,
     generation: u64,
     before_close_seen: AtomicBool,
+    muted: AtomicBool,
+    close_requested: AtomicBool,
 }
 
 #[cfg(target_os = "macos")]
@@ -2336,24 +2727,18 @@ fn quit_cef_message_loop_if_available() {
 
 #[cfg(target_os = "macos")]
 unsafe fn request_cef_browser_close(browser: *mut cef_browser_t) {
-    if browser.is_null() {
-        return;
-    }
-    let Some(get_host) = (*browser).get_host else {
-        return;
-    };
-    let host = get_host(browser);
-    if host.is_null() {
-        return;
-    }
-    if let Some(close_browser) = (*host).close_browser {
-        close_browser(host, 1);
-    }
+    with_browser_host(browser, |host| {
+        if let Some(close_browser) = (*host).close_browser {
+            close_browser(host, 1);
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
 fn request_all_cef_browsers_close() {
-    CEF_CLOSE_ALL_REQUESTED.store(true, Ordering::Release);
+    if CEF_CLOSE_ALL_REQUESTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
     let mut browsers = Vec::new();
     let ui_browser = ui_shell_browser();
     if !ui_browser.is_null() {
@@ -2367,7 +2752,7 @@ fn request_all_cef_browsers_close() {
         }
     });
 
-    if browsers.is_empty() {
+    if browsers.is_empty() && CREATING_TABS.with(|tabs| tabs.borrow().is_empty()) {
         quit_cef_message_loop_if_available();
         return;
     }
@@ -2387,6 +2772,69 @@ unsafe extern "C" fn switchboard_nsapp_window_should_close(
     let _ = self_;
     request_all_cef_browsers_close();
     NO
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn switchboard_quit(_app: ObjcId, _cmd: ObjcSel, _sender: ObjcId) {
+    request_all_cef_browsers_close();
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn install_application_menu(app: ObjcId) -> Result<(), HostError> {
+    // Let the first responder (including Chromium form controls) handle editing.
+    let new_menu = |label: &str| -> Result<ObjcId, HostError> {
+        let menu = msg_send_id(objc_class("NSMenu")?, selector("alloc")?);
+        Ok(msg_send_id_id(
+            menu,
+            selector("initWithTitle:")?,
+            nsstring(label)?,
+        ))
+    };
+    let add = |menu, title: &str, action: ObjcSel, key: &str| -> Result<ObjcId, HostError> {
+        let send: unsafe extern "C" fn(ObjcId, ObjcSel, ObjcId, ObjcSel, ObjcId) -> ObjcId =
+            std::mem::transmute(objc_msgSend as *const ());
+        Ok(send(
+            menu,
+            selector("addItemWithTitle:action:keyEquivalent:")?,
+            nsstring(title)?,
+            action,
+            nsstring(key)?,
+        ))
+    };
+    let bar = new_menu("Switchboard")?;
+    let menu = new_menu("Switchboard")?;
+    let edit = new_menu("Edit")?;
+    for (name, submenu) in [("Switchboard", menu), ("Edit", edit)] {
+        let item = add(bar, name, NIL, "")?;
+        msg_send_void_id(item, selector("setSubmenu:")?, submenu);
+    }
+    let quit = selector("switchboardQuit:")?;
+    class_addMethod(
+        objc_class("NSApplication")?,
+        quit,
+        switchboard_quit as *const c_void,
+        c"v@:@".as_ptr(),
+    );
+    msg_send_void_id(
+        add(menu, "Quit Switchboard", quit, "q")?,
+        selector("setTarget:")?,
+        app,
+    );
+    for (name, action, key) in [
+        ("Undo", "undo:", "z"),
+        ("Redo", "redo:", "Z"),
+        ("Cut", "cut:", "x"),
+        ("Copy", "copy:", "c"),
+        ("Paste", "paste:", "v"),
+        ("Select All", "selectAll:", "a"),
+    ] {
+        add(edit, name, selector(action)?, key)?;
+    }
+    msg_send_void_id(app, selector("setMainMenu:")?, bar);
+    for owned in [edit, menu, bar] {
+        msg_send_void(owned, selector("release")?);
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -2430,6 +2878,7 @@ unsafe fn emit_window_size_from_notification(notification: ObjcId, skip_live_res
     if skip_live_resize {
         let in_live_resize_sel = sel_registerName(b"inLiveResize\0".as_ptr() as *const c_char);
         if in_live_resize_sel != NIL && msg_send_bool(window, in_live_resize_sel) != NO {
+            emit_window_event(WindowEvent::LiveResize);
             return;
         }
     }
@@ -2574,6 +3023,9 @@ fn allocate_cef_app() -> *mut cef_app_t {
 
 #[cfg(target_os = "macos")]
 fn decode_uri_component(value: &str) -> Result<String, &'static str> {
+    if value.len() > 3 * crate::bridge::MAX_BRIDGE_MESSAGE_BYTES {
+        return Err("oversize bridge payload");
+    }
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -2637,15 +3089,13 @@ unsafe extern "C" fn switchboard_ui_on_address_change(
     };
     match decode_client_message(&payload) {
         Ok(envelope) => match envelope.command {
-            UiCommand::SetUiOverlay { visible } => {
-                if let Err(error) = set_ui_overlay_visible(visible) {
+            UiCommand::SetUiOverlay { bounds, .. } => {
+                if let Err(error) = set_ui_overlay(bounds) {
                     eprintln!("switchboard-app: failed to update UI overlay: {error}");
                 }
             }
             UiCommand::SetBrowserMode { active } => {
-                if let Err(error) = set_website_keybindings_active(active) {
-                    eprintln!("switchboard-app: failed to update browser keyboard mode: {error}");
-                }
+                WEBSITE_KEYBINDINGS_ACTIVE.with(|mode| mode.set(active));
             }
             UiCommand::SyncKeybindings {
                 close_tab,
@@ -2728,7 +3178,7 @@ unsafe extern "C" fn switchboard_content_before_popup(
         return 1;
     };
     let url = cef_string_to_owned(target_url);
-    if user_gesture == 0 || url.is_empty() || url.starts_with("app://") {
+    if user_gesture == 0 || !crate::search::allowed_content_url(&url) {
         return 1;
     }
 
@@ -2737,7 +3187,7 @@ unsafe extern "C" fn switchboard_content_before_popup(
         WOD_NEW_FOREGROUND_TAB | WOD_NEW_BACKGROUND_TAB | WOD_NEW_POPUP | WOD_NEW_WINDOW
     );
     if supported_disposition {
-        emit_ui_command(UiCommand::OpenLinkFromTab {
+        defer_ui_command(UiCommand::OpenLinkFromTab {
             source_tab_id: source_tab_id.0,
             generation: (*handler).generation,
             url,
@@ -2761,11 +3211,69 @@ unsafe extern "C" fn switchboard_browser_after_created(
     (*handler).before_close_seen.store(false, Ordering::Release);
     CEF_OPEN_BROWSER_COUNT.fetch_add(1, Ordering::AcqRel);
     if let Some(tab_id) = (*handler).tab_id {
-        favicon_requests().lock().unwrap_or_else(|error| error.into_inner()).remove(&(tab_id, (*handler).generation));
-        remember_browser_for_tab(tab_id, (*handler).generation, browser);
+        CREATING_TABS.with(|creating| {
+            let mut creating = creating.borrow_mut();
+            if creating.get(&tab_id) == Some(&(*handler).generation) {
+                creating.remove(&tab_id);
+            }
+        });
+        favicon_requests()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(&(tab_id, (*handler).generation));
+        if !remember_browser_for_tab(tab_id, (*handler).generation, browser)
+            || (*handler).close_requested.load(Ordering::Acquire)
+            || CEF_CLOSE_ALL_REQUESTED.load(Ordering::Acquire)
+        {
+            request_cef_browser_close(browser);
+            return;
+        }
+        if (*handler).muted.load(Ordering::Acquire) {
+            set_browser_muted(browser, true);
+        }
     } else {
         remember_ui_shell_browser(browser);
     }
+    // CreateBrowser is asynchronous. The container may already have changed
+    // width between requesting a new side page and receiving its WebContents.
+    with_browser_host(browser, |host| {
+        let Some(get_view) = (*host).get_window_handle else {
+            return;
+        };
+        let view = get_view(host);
+        if view == NIL {
+            return;
+        }
+        let parent = msg_send_id(view, sel_registerName(c"superview".as_ptr()));
+        if parent != NIL {
+            let frame = msg_send_rect(parent, sel_registerName(c"bounds".as_ptr()));
+            msg_send_void_rect(view, sel_registerName(c"setFrame:".as_ptr()), frame);
+            msg_send_void_u64(
+                view,
+                sel_registerName(c"setAutoresizingMask:".as_ptr()),
+                CONTENT_VIEW_AUTORE_SIZE_MASK,
+            );
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" fn switchboard_browser_do_close(
+    _self: *mut cef_life_span_handler_t,
+    browser: *mut cef_browser_t,
+) -> c_int {
+    // All Alloy views share one NSWindow. Returning false here would ask
+    // AppKit to close the entire window for each individual page and loop
+    // through windowShouldClose:. Tear down just this child view instead.
+    with_browser_host(browser, |host| {
+        if let Some(get_view) = (*host).get_window_handle {
+            let view = get_view(host);
+            if view != NIL {
+                msg_send_void(view, sel_registerName(c"removeFromSuperview".as_ptr()));
+            }
+        }
+    });
+    1
 }
 
 #[cfg(target_os = "macos")]
@@ -2806,7 +3314,9 @@ unsafe extern "C" fn switchboard_browser_before_close(
         .unwrap_or(0);
     if previous <= 1 {
         CEF_OPEN_BROWSER_COUNT.store(0, Ordering::Release);
-        if CEF_CLOSE_ALL_REQUESTED.load(Ordering::Acquire) {
+        if CEF_CLOSE_ALL_REQUESTED.load(Ordering::Acquire)
+            && CREATING_TABS.with(|tabs| tabs.borrow().is_empty())
+        {
             quit_cef_message_loop_if_available();
         }
     }
@@ -2817,11 +3327,7 @@ fn allocate_life_span_handler(
     tab_id: Option<TabId>,
     generation: u64,
 ) -> *mut cef_life_span_handler_t {
-    let on_before_popup = if tab_id.is_some() {
-        Some(switchboard_content_before_popup as _)
-    } else {
-        None
-    };
+    let on_before_popup = Some(switchboard_content_before_popup as _);
     let handler = Box::new(SwitchboardLifeSpanHandler {
         handler: cef_life_span_handler_t {
             base: ref_counted_base::<cef_life_span_handler_t>(),
@@ -2829,12 +3335,14 @@ fn allocate_life_span_handler(
             on_before_popup_aborted: None,
             on_before_dev_tools_popup: None,
             on_after_created: Some(switchboard_browser_after_created),
-            do_close: None,
+            do_close: Some(switchboard_browser_do_close),
             on_before_close: Some(switchboard_browser_before_close),
         },
         tab_id,
         generation,
         before_close_seen: AtomicBool::new(false),
+        muted: AtomicBool::new(false),
+        close_requested: AtomicBool::new(false),
     });
     let pointer = Box::into_raw(handler);
     unsafe { &mut (*pointer).handler }
@@ -2888,7 +3396,7 @@ fn allocate_ui_cef_client() -> *mut cef_client_t {
             get_load_handler: None,
             get_print_handler: None,
             get_render_handler: None,
-            get_request_handler: None,
+            get_request_handler: Some(navigation_guard::<true>),
             on_process_message_received: None,
         },
         display_handler,
@@ -2932,11 +3440,13 @@ unsafe extern "C" fn switchboard_resource_handler_get_response_headers(
     response_length: *mut i64,
     _redirect_url: *mut cef_string_t,
 ) {
-    if self_.is_null() { return; }
+    if self_.is_null() {
+        return;
+    }
     let this = &*(self_ as *mut SwitchboardUiResourceHandler);
-    let image = this.image.is_some();
+    let (mime, body) = this.asset.content();
     if !response_length.is_null() {
-        *response_length = this.image.as_deref().unwrap_or_else(|| ui_shell_body()).len() as i64;
+        *response_length = body.len() as i64;
     }
     if response.is_null() {
         return;
@@ -2950,7 +3460,7 @@ unsafe extern "C" fn switchboard_resource_handler_get_response_headers(
         });
     }
     if let Some(set_mime_type) = (*response).set_mime_type {
-        with_stack_cef_string(if image { "image/png" } else { "text/html" }, |value| unsafe {
+        with_stack_cef_string(mime, |value| unsafe {
             set_mime_type(response, value);
         });
     }
@@ -2980,7 +3490,7 @@ unsafe extern "C" fn switchboard_resource_handler_get_response_headers(
         });
         with_stack_cef_string("Content-Security-Policy", |name| {
             with_stack_cef_string(
-                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
+                "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'",
                 |value| unsafe {
                     set_header_by_name(response, name, value, 1);
                 },
@@ -3011,7 +3521,7 @@ unsafe extern "C" fn switchboard_resource_handler_skip(
         }
         return 1;
     }
-    let total = (*this).image.as_deref().unwrap_or_else(|| ui_shell_body()).len();
+    let total = (*this).asset.content().1.len();
     let remaining = total.saturating_sub((*this).offset);
     let to_skip = (bytes_to_skip as usize).min(remaining);
     (*this).offset += to_skip;
@@ -3036,7 +3546,7 @@ unsafe extern "C" fn switchboard_resource_handler_read(
         return 0;
     }
     let this = self_ as *mut SwitchboardUiResourceHandler;
-    let body = (*this).image.as_deref().unwrap_or_else(|| ui_shell_body());
+    let body = (*this).asset.content().1;
     let remaining = body.len().saturating_sub((*this).offset);
     if remaining == 0 {
         if !bytes_read.is_null() {
@@ -3089,21 +3599,48 @@ unsafe extern "C" fn switchboard_scheme_factory_create(
     if browser.is_null() {
         return std::ptr::null_mut();
     }
-    let Some(url) = request_string(request, false) else { return std::ptr::null_mut(); };
-    if request_string(request, true).as_deref() != Some("GET") { return std::ptr::null_mut(); }
-    let image = if let Some((profile_id, id)) = favicon_asset_id(&url) {
-        if !ui_shell_browser_matches(browser) || !cef_frame_is_main(frame) { return std::ptr::null_mut(); }
-        let assets = favicon_assets().lock().unwrap_or_else(|error| error.into_inner());
-        let Some(icon) = assets.get(&id).filter(|icon| icon.profile_id == profile_id) else { return std::ptr::null_mut(); };
-        Some(icon.png.clone())
+    let Some(url) = request_string(request, false) else {
+        return std::ptr::null_mut();
+    };
+    if request_string(request, true).as_deref() != Some("GET") {
+        return std::ptr::null_mut();
+    }
+    let document_url = url.split(['?', '#']).next().unwrap_or("");
+    let asset = if matches!(document_url, "app://ui" | "app://ui/") {
+        ShellAsset::Document
     } else {
-        let document_url = url.split(['?', '#']).next().unwrap_or("");
-        if document_url != "app://ui" && document_url != "app://ui/" { return std::ptr::null_mut(); }
-        None
+        // Scheme callbacks run on the IO thread. Compare the published ID, never a
+        // thread-local browser pointer or an origin supplied by the renderer.
+        if !ui_shell_browser_matches(browser) || !cef_frame_is_main(frame) {
+            return std::ptr::null_mut();
+        }
+        match url.as_str() {
+            "app://ui/shell.js" => ShellAsset::Script,
+            "app://ui/shell.css" => ShellAsset::Style,
+            _ => {
+                let Some((profile_id, id)) = favicon_asset_id(&url) else {
+                    return std::ptr::null_mut();
+                };
+                let assets = favicon_assets()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(icon) = assets.get(&id).filter(|icon| icon.profile_id == profile_id)
+                else {
+                    return std::ptr::null_mut();
+                };
+                ShellAsset::Image(icon.png.clone())
+            }
+        }
     };
     let handler = Box::new(SwitchboardUiResourceHandler {
         handler: cef_resource_handler_t {
-            base: cef_base_ref_counted_t { size: size_of::<cef_resource_handler_t>(), add_ref: Some(resource_add_ref), release: Some(resource_release), has_one_ref: Some(resource_one_ref), has_at_least_one_ref: Some(resource_any_ref) },
+            base: cef_base_ref_counted_t {
+                size: size_of::<cef_resource_handler_t>(),
+                add_ref: Some(resource_add_ref),
+                release: Some(resource_release),
+                has_one_ref: Some(resource_one_ref),
+                has_at_least_one_ref: Some(resource_any_ref),
+            },
             open: Some(switchboard_resource_handler_open),
             process_request: Some(switchboard_resource_handler_process_request),
             get_response_headers: Some(switchboard_resource_handler_get_response_headers),
@@ -3113,7 +3650,7 @@ unsafe extern "C" fn switchboard_scheme_factory_create(
             cancel: Some(switchboard_resource_handler_cancel),
         },
         offset: 0,
-        image,
+        asset,
         references: AtomicUsize::new(1),
     });
     let ptr = Box::into_raw(handler);
@@ -3320,71 +3857,39 @@ unsafe extern "C" fn switchboard_content_on_pre_key_event(
         return 0;
     }
     let handler = self_ as *mut SwitchboardContentKeyboardHandler;
-    if !remember_browser_for_tab((*handler).tab_id, (*handler).generation, browser) {
-        return 0;
-    }
-    let key_event = &*event;
-    if (key_event.type_ != CEF_KEYEVENT_RAWKEYDOWN && key_event.type_ != CEF_KEYEVENT_KEYDOWN)
-        || (key_event.modifiers & CEF_EVENTFLAG_IS_REPEAT) != 0
-        || fallback_shortcut_action(key_event) != Some(UiShortcutAction::Reload)
+    let tab_id = (*handler).tab_id;
+    if !content_browser_matches(tab_id, (*handler).generation, browser)
+        || !VISIBLE_TABS.with(|tabs| tabs.get().contains(&Some(tab_id)))
     {
         return 0;
     }
-    if dispatch_ui_shortcut_action(UiShortcutAction::Reload) {
-        return 1;
-    }
-    0
+    let Some(action) = content_shortcut(&*event, WEBSITE_KEYBINDINGS_ACTIVE.with(Cell::get)) else {
+        return 0;
+    };
+    i32::from(dispatch_ui_shortcut_action(action))
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_content_on_key_event(
-    self_: *mut cef_keyboard_handler_t,
-    browser: *mut cef_browser_t,
-    event: *const cef_key_event_t_switchboard,
-    _os_event: CefEventHandleSwitchboard,
-) -> c_int {
-    if browser.is_null() || event.is_null() {
-        return 0;
+fn content_shortcut(
+    event: &cef_key_event_t_switchboard,
+    browser_mode: bool,
+) -> Option<UiShortcutAction> {
+    if event.size < size_of::<cef_key_event_t_switchboard>()
+        || !matches!(event.type_, CEF_KEYEVENT_RAWKEYDOWN | CEF_KEYEVENT_KEYDOWN)
+        || event.modifiers & CEF_EVENTFLAG_IS_REPEAT != 0
+        || event.windows_key_code == 0xe5
+    {
+        return None;
     }
-    if !self_.is_null() {
-        let handler = self_ as *mut SwitchboardContentKeyboardHandler;
-        if !remember_browser_for_tab((*handler).tab_id, (*handler).generation, browser) {
-            return 0;
-        }
+    let action = fallback_shortcut_action(event)?;
+    let command = event.modifiers & (CEF_EVENTFLAG_COMMAND_DOWN | CEF_EVENTFLAG_CONTROL_DOWN) != 0;
+    if !command
+        && !(browser_mode && event.focus_on_editable_field == 0)
+        && !(action == UiShortcutAction::EnterBrowserMode && !browser_mode)
+    {
+        return None;
     }
-    let key_event = &*event;
-    if key_event.type_ != CEF_KEYEVENT_RAWKEYDOWN && key_event.type_ != CEF_KEYEVENT_KEYDOWN {
-        return 0;
-    }
-    let browser_mode = WEBSITE_KEYBINDINGS_ACTIVE.with(|slot| slot.get());
-    if !browser_mode {
-        let escape = event_key_token(key_event) == Some(KeyToken::Escape)
-            && key_event.modifiers
-                & (CEF_EVENTFLAG_SHIFT_DOWN
-                    | CEF_EVENTFLAG_CONTROL_DOWN
-                    | CEF_EVENTFLAG_ALT_DOWN
-                    | CEF_EVENTFLAG_COMMAND_DOWN)
-                == 0;
-        return i32::from(
-            escape && dispatch_ui_shortcut_action(UiShortcutAction::EnterBrowserMode),
-        );
-    }
-    if key_event.focus_on_editable_field != 0 {
-        return 0;
-    }
-    if (key_event.modifiers & CEF_EVENTFLAG_IS_REPEAT) != 0 {
-        return 0;
-    }
-    if fallback_shortcut_action(key_event) == Some(UiShortcutAction::Reload) {
-        return i32::from(dispatch_ui_shortcut_action(UiShortcutAction::Reload));
-    }
-    let Some(action) = fallback_shortcut_action(key_event) else {
-        return 0;
-    };
-    if dispatch_ui_shortcut_action(action) {
-        return 1;
-    }
-    0
+    Some(action)
 }
 
 #[cfg(target_os = "macos")]
@@ -3421,7 +3926,11 @@ unsafe extern "C" fn switchboard_content_client_get_load_handler(
 }
 
 #[cfg(target_os = "macos")]
-fn allocate_content_display_handler(profile_id: ProfileId, tab_id: TabId, generation: u64) -> *mut cef_display_handler_t {
+fn allocate_content_display_handler(
+    profile_id: ProfileId,
+    tab_id: TabId,
+    generation: u64,
+) -> *mut cef_display_handler_t {
     let handler = Box::new(SwitchboardContentDisplayHandler {
         handler: cef_display_handler_t {
             base: ref_counted_base::<cef_display_handler_t>(),
@@ -3456,7 +3965,7 @@ fn allocate_content_keyboard_handler(
         handler: cef_keyboard_handler_t_switchboard {
             base: ref_counted_base::<cef_keyboard_handler_t_switchboard>(),
             on_pre_key_event: Some(switchboard_content_on_pre_key_event),
-            on_key_event: Some(switchboard_content_on_key_event),
+            on_key_event: None,
         },
         tab_id,
         generation,
@@ -3516,7 +4025,7 @@ fn allocate_content_cef_client(
             get_load_handler: Some(switchboard_content_client_get_load_handler),
             get_print_handler: None,
             get_render_handler: None,
-            get_request_handler: None,
+            get_request_handler: Some(navigation_guard::<false>),
             on_process_message_received: None,
         },
         profile_id,
@@ -4300,6 +4809,7 @@ impl NativeMacHost {
                 APP_ACTIVATION_POLICY_REGULAR,
             );
             msg_send_void(app, selector("finishLaunching")?);
+            install_application_menu(app)?;
 
             Ok(Self {
                 app,
@@ -4353,7 +4863,12 @@ mod tests {
     fn navigation_tokens_invalidate_same_generation_favicon_callbacks() {
         let tab = switchboard_core::TabId(u64::MAX);
         super::invalidate_favicon_request(tab, 9, Some("https://one.example".into()));
-        let token = super::favicon_requests().lock().unwrap().get(&(tab, 9)).unwrap().token;
+        let token = super::favicon_requests()
+            .lock()
+            .unwrap()
+            .get(&(tab, 9))
+            .unwrap()
+            .token;
         assert!(super::favicon_request_current(tab, 9, token));
         super::invalidate_favicon_request(tab, 9, None);
         assert!(!super::favicon_request_current(tab, 9, token));
@@ -4362,8 +4877,20 @@ mod tests {
     }
     #[test]
     fn favicon_route_accepts_only_exact_numeric_asset_paths() {
-        assert_eq!(super::favicon_asset_id("app://ui/favicon/1/9.png"), Some((switchboard_core::ProfileId(1), 9)));
-        for url in ["https://ui/favicon/1/9.png", "app://ui.evil/favicon/1/9.png", "app://ui/favicon/1/9.png?x=1", "app://ui/favicon/0/9.png", "app://ui/favicon/1/../9.png", "app://ui/favicon/1/%39.png"] { assert_eq!(super::favicon_asset_id(url), None); }
+        assert_eq!(
+            super::favicon_asset_id("app://ui/favicon/1/9.png"),
+            Some((switchboard_core::ProfileId(1), 9))
+        );
+        for url in [
+            "https://ui/favicon/1/9.png",
+            "app://ui.evil/favicon/1/9.png",
+            "app://ui/favicon/1/9.png?x=1",
+            "app://ui/favicon/0/9.png",
+            "app://ui/favicon/1/../9.png",
+            "app://ui/favicon/1/%39.png",
+        ] {
+            assert_eq!(super::favicon_asset_id(url), None);
+        }
     }
     use super::is_exact_ui_url;
     #[cfg(target_os = "macos")]
@@ -4501,8 +5028,13 @@ mod tests {
 impl CefHost for NativeMacHost {
     type Error = HostError;
 
-    fn publish_favicons(&mut self, icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>) {
-        *favicon_assets().lock().unwrap_or_else(|error| error.into_inner()) = icons.clone();
+    fn publish_favicons(
+        &mut self,
+        icons: &std::collections::BTreeMap<u64, switchboard_core::Favicon>,
+    ) {
+        *favicon_assets()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = icons.clone();
     }
 
     fn create_window(&mut self, title: &str, size: WindowSize) -> Result<WindowId, Self::Error> {
@@ -4533,13 +5065,23 @@ impl CefHost for NativeMacHost {
                 return Err(HostError::Native("failed to create NSWindow".to_owned()));
             }
 
+            let set_min: unsafe extern "C" fn(ObjcId, ObjcSel, NSSize) =
+                std::mem::transmute(objc_msgSend as *const ());
+            set_min(
+                window,
+                selector("setMinSize:")?,
+                NSSize {
+                    width: 640.0,
+                    height: 480.0,
+                },
+            );
             msg_send_void_bool(window, selector("setTitlebarAppearsTransparent:")?, YES);
             msg_send_void_i64(
                 window,
                 selector("setTitleVisibility:")?,
                 WINDOW_TITLE_HIDDEN,
             );
-            msg_send_void_bool(window, selector("setMovableByWindowBackground:")?, YES);
+            msg_send_void_bool(window, selector("setMovableByWindowBackground:")?, NO);
             msg_send_void_id(window, selector("setDelegate:")?, self.app);
             msg_send_void(window, selector("center")?);
             let title_value = nsstring(title)?;
@@ -4594,6 +5136,7 @@ impl CefHost for NativeMacHost {
             );
 
             msg_send_void_id(root_view, selector("addSubview:")?, ui_view);
+            msg_send_void_bool(ui_view, selector("setWantsLayer:")?, YES);
             set_ui_view_handles(root_view, ui_view);
             cef.create_browser_in_view(
                 ui_view,
@@ -4619,7 +5162,7 @@ impl CefHost for NativeMacHost {
         generation: u64,
         url: &str,
     ) -> Result<ContentViewId, Self::Error> {
-        if url.starts_with("app://") {
+        if !crate::search::allowed_content_url(url) {
             return Err(HostError::InvalidContentUrl(url.to_owned()));
         }
 
@@ -4632,19 +5175,31 @@ impl CefHost for NativeMacHost {
             msg_send_void_bool(root_view, selector("setAutoresizesSubviews:")?, YES);
             let frame = content_container_frame(root_view)?;
             let content_view = create_content_container(frame)?;
-            apply_content_keybindings_border(content_view, false)?;
+            clip_content(content_view)?;
             msg_send_void_u64(
                 content_view,
                 selector("setAutoresizingMask:")?,
                 CONTENT_VIEW_AUTORE_SIZE_MASK,
             );
-            msg_send_void_id(root_view, selector("addSubview:")?, content_view);
+            if OVERLAY_VISIBLE.with(Cell::get) {
+                let ui = UI_SHELL_VIEW.with(|view| *view.borrow());
+                msg_send_void_id_i64_id(
+                    root_view,
+                    selector("addSubview:positioned:relativeTo:")?,
+                    content_view,
+                    -1,
+                    ui,
+                );
+            } else {
+                msg_send_void_id(root_view, selector("addSubview:")?, content_view);
+            }
 
             let mut cef_client: Option<*mut cef_client_t> = None;
             let backend = if let Some(cef) = self.cef.as_ref() {
                 set_active_content_browser(std::ptr::null_mut());
                 let client = allocate_content_cef_client(profile_id, tab_id, generation);
                 let request_context = cef.request_context_for_profile(profile_id)?;
+                CREATING_TABS.with(|creating| creating.borrow_mut().insert(tab_id, generation));
                 if let Err(error) = cef.create_browser_in_view(
                     content_view,
                     url,
@@ -4653,6 +5208,7 @@ impl CefHost for NativeMacHost {
                     frame.size.width,
                     frame.size.height,
                 ) {
+                    CREATING_TABS.with(|creating| creating.borrow_mut().remove(&tab_id));
                     free_content_cef_client(client);
                     return Err(error);
                 }
@@ -4664,9 +5220,6 @@ impl CefHost for NativeMacHost {
                 set_active_content_tab(Some(tab_id));
                 ContentBackend::WebKit(content_view)
             };
-
-            let title_value = nsstring(&format!("Switchboard - {url}"))?;
-            msg_send_void_id(window, selector("setTitle:")?, title_value);
 
             self.next_content_view_id += 1;
             let view_id = ContentViewId(self.next_content_view_id);
@@ -4686,18 +5239,11 @@ impl CefHost for NativeMacHost {
         tab_id: TabId,
         url: &str,
     ) -> Result<(), Self::Error> {
-        if url.starts_with("app://") {
+        if !crate::search::allowed_content_url(url) {
             return Err(HostError::InvalidContentUrl(url.to_owned()));
         }
 
-        let window_id = self
-            .content_view_windows
-            .get(&view_id)
-            .copied()
-            .ok_or_else(|| HostError::Native(format!("content view not found: {}", view_id.0)))?;
-
         unsafe {
-            let window = self.window_for(window_id)?;
             let content_backend = self.content_views.get(&view_id).copied().ok_or_else(|| {
                 HostError::Native(format!("content view not found: {}", view_id.0))
             })?;
@@ -4716,6 +5262,7 @@ impl CefHost for NativeMacHost {
                     if frame.is_null() {
                         return Err(HostError::Native("CEF main frame unavailable".to_owned()));
                     }
+                    let _frame_ref = CefReturnedRef(frame.cast());
                     let load_url = (*frame).load_url.ok_or_else(|| {
                         HostError::Native("CEF frame load_url callback unavailable".to_owned())
                     })?;
@@ -4723,8 +5270,6 @@ impl CefHost for NativeMacHost {
                     set_active_content_tab(Some(tab_id));
                 }
             }
-            let title_value = nsstring(&format!("Switchboard - {url}"))?;
-            msg_send_void_id(window, selector("setTitle:")?, title_value);
         }
         self.content_view_tabs.insert(view_id, tab_id);
         Ok(())
@@ -4750,20 +5295,6 @@ impl CefHost for NativeMacHost {
                 if visible { NO } else { YES },
             );
         }
-        if visible {
-            set_active_content_container(container)?;
-            if let Some(tab_id) = self.content_view_tabs.get(&view_id).copied() {
-                set_active_content_tab(Some(tab_id));
-                let mapped_browser = browser_for_tab(tab_id);
-                if !mapped_browser.is_null() {
-                    set_active_content_browser(mapped_browser);
-                } else {
-                    set_active_content_browser(std::ptr::null_mut());
-                }
-            }
-        } else {
-            clear_active_content_container_if_matches(container)?;
-        }
         Ok(())
     }
 
@@ -4774,79 +5305,46 @@ impl CefHost for NativeMacHost {
         ratio: f64,
         split_enabled: bool,
     ) -> Result<(), Self::Error> {
-        let Some(primary_id) = primary else {
+        let ids = [primary, secondary.filter(|_| split_enabled)];
+        let tabs = ids.map(|id| id.and_then(|id| self.content_view_tabs.get(&id).copied()));
+        VISIBLE_TABS.with(|visible| visible.set(tabs));
+        set_active_content_tab(tabs[0]);
+        set_active_content_browser(tabs[0].map(browser_for_tab).unwrap_or(std::ptr::null_mut()));
+        let Some(id) = primary.or(secondary) else {
             return Ok(());
-        };
-        let primary_backend = self
-            .content_views
-            .get(&primary_id)
-            .copied()
-            .ok_or_else(|| {
-                HostError::Native(format!("content view not found: {}", primary_id.0))
-            })?;
-        let primary_container = match primary_backend {
-            ContentBackend::WebKit(view) | ContentBackend::Cef(view) => view,
         };
         let window_id = self
             .content_view_windows
-            .get(&primary_id)
+            .get(&id)
             .copied()
-            .ok_or_else(|| HostError::Native("primary content window is missing".to_owned()))?;
+            .ok_or_else(|| HostError::Native("missing content window".into()))?;
         unsafe {
             let window = self.window_for(window_id)?;
             let root = msg_send_id(window, selector("contentView")?);
-            let full = if self.focus_mode {
-                msg_send_rect(root, selector("bounds")?)
-            } else {
-                content_container_frame(root)?
-            };
-            apply_content_keybindings_border(primary_container, WEBSITE_KEYBINDINGS_ACTIVE.with(Cell::get))?;
-            let split_gap = if self.focus_mode { 0.0 } else { CONTENT_GAP };
-            if split_enabled {
-                let clamped = ratio.clamp(0.25, 0.75);
-                let primary_width = ((full.size.width - split_gap) * clamped).max(1.0);
-                msg_send_void_rect(
-                    primary_container,
-                    selector("setFrame:")?,
-                    NSRect {
-                        origin: full.origin,
-                        size: NSSize {
-                            width: primary_width,
-                            height: full.size.height,
-                        },
-                    },
-                );
-            }
-            if let Some(secondary_id) = secondary.filter(|_| split_enabled) {
-                let secondary_backend =
-                    self.content_views
-                        .get(&secondary_id)
-                        .copied()
-                        .ok_or_else(|| {
-                            HostError::Native(format!("content view not found: {}", secondary_id.0))
-                        })?;
-                let secondary_container = match secondary_backend {
-                    ContentBackend::WebKit(view) | ContentBackend::Cef(view) => view,
+            let full = content_container_frame(root)?;
+            let gap = if self.focus_mode { 0.0 } else { CONTENT_GAP };
+            let first = ((full.size.width - gap) * ratio.clamp(0.25, 0.75))
+                .round()
+                .max(1.0);
+            for (index, id) in ids.into_iter().enumerate() {
+                let Some(id) = id else {
+                    continue;
                 };
-                apply_content_keybindings_border(secondary_container, false)?;
-                let primary_width = ((full.size.width - split_gap) * ratio.clamp(0.25, 0.75)).max(1.0);
-                let secondary_width = (full.size.width - primary_width - split_gap).max(1.0);
-                msg_send_void_rect(
-                    secondary_container,
-                    selector("setFrame:")?,
-                    NSRect {
-                        origin: NSPoint {
-                            x: full.origin.x + primary_width + split_gap,
-                            y: full.origin.y,
-                        },
-                        size: NSSize {
-                            width: secondary_width,
-                            height: full.size.height,
-                        },
-                    },
-                );
-            } else if !split_enabled {
-                msg_send_void_rect(primary_container, selector("setFrame:")?, full);
+                let container = match self.content_views.get(&id).copied() {
+                    Some(ContentBackend::WebKit(view) | ContentBackend::Cef(view)) => view,
+                    None => return Err(HostError::Native("missing content pane".into())),
+                };
+                let mut frame = full;
+                if split_enabled {
+                    if index == 0 {
+                        frame.size.width = first;
+                    } else {
+                        frame.origin.x += first + gap;
+                        frame.size.width = (full.size.width - first - gap).max(1.0);
+                    }
+                }
+                clip_content(container)?;
+                msg_send_void_rect(container, selector("setFrame:")?, frame);
             }
         }
         Ok(())
@@ -4855,7 +5353,52 @@ impl CefHost for NativeMacHost {
     fn set_focus_mode(&mut self, active: bool) -> Result<(), Self::Error> {
         self.focus_mode = active;
         NATIVE_FOCUS_MODE.with(|mode| mode.set(active));
-        set_ui_overlay_visible(!active)
+        Ok(())
+    }
+
+    fn set_panels(&mut self, left: bool, right: bool) -> Result<(), Self::Error> {
+        NATIVE_PANELS.with(|panels| panels.set((left, right)));
+        Ok(())
+    }
+
+    fn find_in_page(
+        &mut self,
+        view_id: ContentViewId,
+        text: &str,
+        backwards: bool,
+        find_next: bool,
+    ) -> Result<(), Self::Error> {
+        let browser = self.browser_for_content_view(view_id)?;
+        unsafe {
+            with_browser_host(browser, |host| {
+                if text.is_empty() {
+                    if let Some(stop) = (*host).stop_finding {
+                        stop(host, 1);
+                    }
+                } else if let Some(find) = (*host).find {
+                    with_stack_cef_string(text, |s| {
+                        find(host, s, i32::from(!backwards), 0, i32::from(find_next))
+                    });
+                }
+            });
+        }
+        Ok(())
+    }
+
+    fn set_content_muted(
+        &mut self,
+        view_id: ContentViewId,
+        muted: bool,
+    ) -> Result<(), Self::Error> {
+        if let Some(&client) = self.cef_clients.get(&view_id) {
+            unsafe {
+                let client = &*(client as *const SwitchboardContentClient);
+                let handler = &*(client.life_span_handler as *const SwitchboardLifeSpanHandler);
+                handler.muted.store(muted, Ordering::Release);
+                set_browser_muted(browser_for_tab(client.tab_id), muted);
+            }
+        }
+        Ok(())
     }
 
     fn go_back(&mut self, view_id: ContentViewId) -> Result<(), Self::Error> {
@@ -4906,6 +5449,7 @@ impl CefHost for NativeMacHost {
                     "CEF UI main frame unavailable".to_owned(),
                 ));
             }
+            let _frame_ref = CefReturnedRef(frame.cast());
             let execute = (*frame).execute_java_script.ok_or_else(|| {
                 HostError::Native("CEF execute_java_script unavailable".to_owned())
             })?;
@@ -4951,6 +5495,7 @@ impl CefHost for NativeMacHost {
                 ));
             }
 
+            let _host_ref = CefReturnedRef(browser_host.cast());
             let has_dev_tools = (*browser_host).has_dev_tools.ok_or_else(|| {
                 HostError::Native("CEF has_dev_tools callback unavailable".to_owned())
             })?;
@@ -4996,6 +5541,7 @@ impl CefHost for NativeMacHost {
                             "CEF browser main frame unavailable".to_owned(),
                         ));
                     }
+                    let _frame_ref = CefReturnedRef(frame.cast());
                     let load_url = (*frame).load_url.ok_or_else(|| {
                         HostError::Native("CEF frame load_url unavailable".to_owned())
                     })?;
@@ -5008,20 +5554,12 @@ impl CefHost for NativeMacHost {
     }
 
     fn destroy_content_view(&mut self, view_id: ContentViewId) -> Result<(), Self::Error> {
-        let tab_id = self.content_view_tabs.get(&view_id).copied();
-        if let Some(tab_id) = tab_id {
-            let browser = browser_for_tab(tab_id);
-            if !browser.is_null() {
-                unsafe {
-                    if let Some(get_host) = (*browser).get_host {
-                        let browser_host = get_host(browser);
-                        if !browser_host.is_null() {
-                            if let Some(close_browser) = (*browser_host).close_browser {
-                                close_browser(browser_host, 1);
-                            }
-                        }
-                    }
-                }
+        if let Some(&client) = self.cef_clients.get(&view_id) {
+            unsafe {
+                let client = &*(client as *const SwitchboardContentClient);
+                let handler = &*(client.life_span_handler as *const SwitchboardLifeSpanHandler);
+                handler.close_requested.store(true, Ordering::Release);
+                request_cef_browser_close(browser_for_tab(client.tab_id));
             }
         }
         let content_backend = self
@@ -5031,7 +5569,6 @@ impl CefHost for NativeMacHost {
         let container = match content_backend {
             ContentBackend::WebKit(container) | ContentBackend::Cef(container) => container,
         };
-        clear_active_content_container_if_matches(container)?;
         self.content_view_windows.remove(&view_id);
         self.content_view_tabs.remove(&view_id);
 
@@ -5053,6 +5590,7 @@ impl CefHost for NativeMacHost {
 
     fn has_live_content_browser(&self, tab_id: TabId) -> bool {
         !browser_for_tab(tab_id).is_null()
+            || CREATING_TABS.with(|creating| creating.borrow().contains_key(&tab_id))
     }
 
     fn run_event_loop(&mut self) -> Result<(), Self::Error> {
@@ -5068,6 +5606,9 @@ impl CefHost for NativeMacHost {
                 CEF_CLOSE_ALL_REQUESTED.store(false, Ordering::Release);
                 cef.run_message_loop();
                 let ui_client = cef.ui_client();
+                // Allow all CEF threads to finish before releasing the
+                // host's final ownership of callbacks and their handlers.
+                cef.shutdown();
                 for client in self.cef_clients.values().copied() {
                     free_content_cef_client(client);
                 }
@@ -5075,12 +5616,11 @@ impl CefHost for NativeMacHost {
                     free_content_cef_client(client);
                 }
                 self.cef_clients.clear();
-                cef.shutdown();
                 free_ui_cef_client(ui_client);
                 self.cef = None;
                 set_active_content_tab(None);
                 set_active_content_browser(std::ptr::null_mut());
-                set_active_content_container(NIL)?;
+                VISIBLE_TABS.with(|tabs| tabs.set([None, None]));
                 set_ui_shell_browser(std::ptr::null_mut());
             } else {
                 msg_send_void(self.app, selector("run")?);
@@ -5128,11 +5668,17 @@ unsafe fn nsstring(value: &str) -> Result<ObjcId, HostError> {
 #[cfg(target_os = "macos")]
 unsafe fn content_container_frame(root_view: ObjcId) -> Result<NSRect, HostError> {
     let bounds = msg_send_rect(root_view, selector("bounds")?);
-    let width = (bounds.size.width - UI_LEFT_WIDTH - CONTENT_GAP * 2.0).max(1.0);
+    if NATIVE_FOCUS_MODE.with(Cell::get) {
+        return Ok(bounds);
+    }
+    let (left, right) = NATIVE_PANELS.with(Cell::get);
+    let left = if left { UI_LEFT_WIDTH } else { 0.0 };
+    let right = if right { UI_RIGHT_WIDTH } else { 0.0 };
+    let width = (bounds.size.width - left - right - CONTENT_GAP * 2.0).max(1.0);
     let height = (bounds.size.height - UI_TOP_HEIGHT - CONTENT_GAP * 2.0).max(1.0);
     Ok(NSRect {
         origin: NSPoint {
-            x: UI_LEFT_WIDTH + CONTENT_GAP,
+            x: left + CONTENT_GAP,
             y: CONTENT_GAP,
         },
         size: NSSize { width, height },

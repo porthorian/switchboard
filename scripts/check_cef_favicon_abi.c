@@ -3,6 +3,14 @@
 #include "include/capi/cef_browser_capi.h"
 #include "include/capi/cef_image_capi.h"
 #include "include/capi/cef_request_capi.h"
+#include "include/capi/cef_request_handler_capi.h"
+#include "include/capi/cef_keyboard_handler_capi.h"
+_Static_assert(sizeof(cef_key_event_t) == 40, "keyboard event ABI");
+_Static_assert(offsetof(cef_key_event_t, focus_on_editable_field) == 32, "editable focus ABI");
+_Static_assert(sizeof(cef_request_handler_t) == 128, "request handler ABI");
+_Static_assert(offsetof(cef_request_handler_t, on_before_browse) == 40, "navigation policy ABI");
+_Static_assert(offsetof(cef_browser_host_t, find) == 208, "find ABI");
+_Static_assert(offsetof(cef_browser_host_t, set_audio_muted) == 520, "mute ABI");
 _Static_assert(sizeof(cef_download_image_callback_t) == 48, "download callback ABI");
 _Static_assert(sizeof(cef_image_t) == 144, "image ABI");
 _Static_assert(offsetof(cef_image_t, get_as_png) == 128, "PNG export ABI");

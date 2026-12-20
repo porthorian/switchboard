@@ -2,6 +2,7 @@ mod bridge;
 mod host;
 mod persistence;
 mod runtime;
+mod search;
 
 use host::DefaultHost;
 #[cfg(target_os = "macos")]

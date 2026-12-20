@@ -10,6 +10,16 @@ pub trait Persistence {
 
     /// Atomically persists the candidate domain state and its committed revision.
     fn commit(&mut self, state: &BrowserState, revision: u64) -> Result<(), Self::Error>;
+
+    /// Commit a single reducer transition against the last durable state.
+    fn commit_changes(
+        &mut self,
+        _previous: &BrowserState,
+        state: &BrowserState,
+        revision: u64,
+    ) -> Result<(), Self::Error> {
+        self.commit(state, revision)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -77,7 +87,7 @@ impl<P: Persistence> Engine<P> {
 
         let to_revision = from_revision.saturating_add(1);
         self.persistence
-            .commit(&candidate, to_revision)
+            .commit_changes(&self.state, &candidate, to_revision)
             .map_err(EngineError::Persist)?;
         self.state = candidate;
         self.revision = to_revision;
@@ -146,14 +156,34 @@ mod tests {
     #[test]
     fn failed_favicon_commit_keeps_cache_and_revision_unchanged() {
         let (mut initial, workspace) = seeded(NoopPersistence);
-        initial.dispatch(Intent::NewTab { workspace_id: workspace, url: Some("https://example.com".into()), make_active: true }).unwrap();
+        initial
+            .dispatch(Intent::NewTab {
+                workspace_id: workspace,
+                url: Some("https://example.com".into()),
+                make_active: true,
+            })
+            .unwrap();
         let tab_id = *initial.state().tabs.keys().next().unwrap();
-        let mut engine = Engine::with_state(FailingPersistence, initial.state().clone(), initial.revision());
+        let mut engine = Engine::with_state(
+            FailingPersistence,
+            initial.state().clone(),
+            initial.revision(),
+        );
         let before = engine.state().clone();
         let revision = engine.revision();
         let mut png = vec![0; 33];
-        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"); png[19] = 16; png[23] = 16;
-        assert!(matches!(engine.dispatch(Intent::ObserveTabFavicon { tab_id, page_url: "https://example.com".into(), icon_url: "https://example.com/icon.png".into(), png }), Err(EngineError::Persist(Fail))));
+        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        png[19] = 16;
+        png[23] = 16;
+        assert!(matches!(
+            engine.dispatch(Intent::ObserveTabFavicon {
+                tab_id,
+                page_url: "https://example.com".into(),
+                icon_url: "https://example.com/icon.png".into(),
+                png
+            }),
+            Err(EngineError::Persist(Fail))
+        ));
         assert_eq!(engine.state(), &before);
         assert_eq!(engine.revision(), revision);
     }

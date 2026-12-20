@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ids::{ProfileId, TabId, WorkspaceId};
-use crate::intent::{ClearHistoryScope, Intent};
+use crate::intent::{ClearHistoryScope, Intent, PagePlacement};
 use crate::patch::PatchOp;
 use crate::state::{
     BrowserState, HistoryEntry, RestorePosition, SettingValue, Tab, TabRuntimeState, TabStatus,
@@ -9,7 +9,7 @@ use crate::state::{
 
 const WARM_POOL_BUDGET_KEY: &str = "warm_pool_budget";
 const DEFAULT_WARM_POOL_BUDGET: usize = 8;
-const MAX_WARM_POOL_BUDGET: usize = 32;
+const MAX_WARM_POOL_BUDGET: usize = 8;
 const HOMEPAGE_KEY: &str = "homepage";
 const NEW_TAB_BEHAVIOR_KEY: &str = "new_tab_behavior";
 const NEW_TAB_CUSTOM_URL_KEY: &str = "new_tab_custom_url";
@@ -52,6 +52,9 @@ pub enum ReduceError {
         tab_id: TabId,
     },
     InvalidSplitRatio,
+    InvalidWorkspace,
+    InvalidSelection,
+    InvalidTag,
     AmbiguousKeybinding(String),
 }
 
@@ -60,7 +63,12 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
     let mut enforce = false;
 
     match intent {
-        Intent::ObserveTabFavicon { tab_id, page_url, icon_url, png } => {
+        Intent::ObserveTabFavicon {
+            tab_id,
+            page_url,
+            icon_url,
+            png,
+        } => {
             state.observe_favicon(tab_id, page_url, icon_url, png, &mut ops);
         }
         Intent::UiReady { .. } => enforce = true,
@@ -139,7 +147,8 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             }
             state.profiles.remove(&profile_id);
             state.history.remove(&profile_id);
-            state.favicons.retain(|_, icon| icon.profile_id != profile_id);
+            std::sync::Arc::make_mut(&mut state.favicons)
+                .retain(|_, icon| icon.profile_id != profile_id);
             state.warm_lru.remove(&profile_id);
             ops.push(PatchOp::RemoveProfile { profile_id });
             if state.active_profile_id == Some(profile_id) {
@@ -177,6 +186,74 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
                 state.workspaces[&workspace_id].clone(),
             ));
             ops.push(PatchOp::UpsertProfile(state.profiles[&profile_id].clone()));
+        }
+        Intent::SaveWorkspace {
+            profile_id,
+            workspace_id,
+            name,
+            icon,
+            color,
+        } => {
+            let name = name.trim();
+            let icon = icon.trim();
+            if state.active_profile_id != Some(profile_id)
+                || name.is_empty()
+                || name.chars().count() > 80
+                || name.chars().any(char::is_control)
+                || icon.chars().count() > 12
+                || icon.chars().any(char::is_control)
+                || color > 8
+            {
+                return Err(ReduceError::InvalidWorkspace);
+            }
+            let id = if let Some(id) = workspace_id {
+                if !state
+                    .workspaces
+                    .get(&id)
+                    .is_some_and(|ws| ws.profile_id == profile_id)
+                {
+                    return Err(ReduceError::InvalidWorkspace);
+                }
+                id
+            } else {
+                let id = state
+                    .add_workspace(profile_id, name)
+                    .map_err(|_| ReduceError::ProfileNotFound(profile_id))?;
+                let profile = state
+                    .profiles
+                    .get_mut(&profile_id)
+                    .expect("workspace profile");
+                profile.active_workspace_id = Some(id);
+                ops.push(PatchOp::UpsertProfile(profile.clone()));
+                enforce = true;
+                id
+            };
+            let workspace = state.workspaces.get_mut(&id).expect("checked workspace");
+            workspace.name = name.to_owned();
+            workspace.icon = icon.to_owned();
+            workspace.color = color;
+            ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
+        }
+        Intent::ReorderWorkspace {
+            workspace_id,
+            before,
+        } => {
+            let profile = state
+                .active_profile_id
+                .and_then(|id| state.profiles.get_mut(&id))
+                .ok_or(ReduceError::InvalidWorkspace)?;
+            let order = &mut profile.workspace_order;
+            if !order.contains(&workspace_id) || before.is_some_and(|id| !order.contains(&id)) {
+                return Err(ReduceError::InvalidWorkspace);
+            }
+            if before != Some(workspace_id) {
+                order.retain(|id| *id != workspace_id);
+                let index = before
+                    .and_then(|id| order.iter().position(|next| *next == id))
+                    .unwrap_or(order.len());
+                order.insert(index, workspace_id);
+                ops.push(PatchOp::UpsertProfile(profile.clone()));
+            }
         }
         Intent::RenameWorkspace { workspace_id, name } => {
             let workspace = state
@@ -305,7 +382,11 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             enforce = true;
         }
         Intent::Navigate { tab_id, url } | Intent::ObserveTabUrl { tab_id, url } => {
-            let profile = state.tabs.get(&tab_id).ok_or(ReduceError::TabNotFound(tab_id))?.profile_id;
+            let profile = state
+                .tabs
+                .get(&tab_id)
+                .ok_or(ReduceError::TabNotFound(tab_id))?
+                .profile_id;
             let favicon_id = state.favicon_for_page(profile, &url);
             let tab = open_tab_mut(state, tab_id)?;
             if tab.url != url {
@@ -402,6 +483,53 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             restore_tab(state, tab_id, false, &mut ops)?;
             enforce = true;
         }
+        Intent::RestoreAndActivate { tab_id } => {
+            if state.tabs.get(&tab_id).map(|tab| tab.profile_id) != state.active_profile_id {
+                return Err(ReduceError::InvalidSelection);
+            }
+            restore_tab(state, tab_id, true, &mut ops)?;
+            enforce = true;
+        }
+        Intent::ReopenLast => {
+            let latest = state
+                .tabs
+                .values()
+                .filter(|tab| Some(tab.profile_id) == state.active_profile_id)
+                .filter_map(|tab| match tab.status {
+                    TabStatus::Done {
+                        completed_at_ms, ..
+                    } => Some((completed_at_ms, tab.id)),
+                    _ => None,
+                })
+                .max();
+            if let Some((_, tab_id)) = latest {
+                restore_tab(state, tab_id, true, &mut ops)?;
+                enforce = true;
+            }
+        }
+        Intent::CleanWorkspace {
+            workspace_id,
+            completed_at_ms,
+        } => {
+            if state.active_workspace_id() != Some(workspace_id) {
+                return Err(ReduceError::InvalidWorkspace);
+            }
+            let ids = state.workspaces[&workspace_id]
+                .tab_order
+                .iter()
+                .copied()
+                .filter(|id| !state.tabs[id].locked && !state.tabs[id].pinned)
+                .collect();
+            complete_selection(state, ids, completed_at_ms, &mut ops)?;
+            enforce = true;
+        }
+        Intent::CompleteTabs {
+            tab_ids,
+            completed_at_ms,
+        } => {
+            complete_selection(state, tab_ids, completed_at_ms, &mut ops)?;
+            enforce = true;
+        }
         Intent::WakeSnoozed { now_ms } => {
             let due: Vec<_> = state
                 .tabs
@@ -447,6 +575,10 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
                 delete_tab_record(state, tab_id, &mut ops);
             }
         }
+        Intent::PlaceTab { tab_id, placement } => {
+            place_tab(state, tab_id, placement, &mut ops)?;
+            enforce = true;
+        }
         Intent::MoveTab {
             tab_id,
             workspace_id,
@@ -491,6 +623,24 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             tab.locked = locked;
             ops.push(PatchOp::UpsertTab(tab.clone()));
         }
+        Intent::SetTabMuted { tab_id, muted } => {
+            let tab = open_tab_mut(state, tab_id)?;
+            if tab.muted != muted {
+                tab.muted = muted;
+                ops.push(PatchOp::UpsertTab(tab.clone()));
+            }
+        }
+        Intent::TagTab { tab_id, tag } => {
+            let tag = tag.trim();
+            if tag.chars().count() > 32 || tag.chars().any(char::is_control) {
+                return Err(ReduceError::InvalidTag);
+            }
+            let tab = open_tab_mut(state, tab_id)?;
+            if tab.tag != tag {
+                tab.tag = tag.to_owned();
+                ops.push(PatchOp::UpsertTab(tab.clone()));
+            }
+        }
         Intent::DiscardTab { tab_id } => {
             let tab = state
                 .tabs
@@ -523,7 +673,7 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
                 .workspaces
                 .get_mut(&workspace_id)
                 .ok_or(ReduceError::WorkspaceNotFound(workspace_id))?;
-            if workspace.primary_tab_id == Some(tab_id) {
+            if workspace.primary_tab_id.is_none() || workspace.primary_tab_id == Some(tab_id) {
                 return Err(ReduceError::InvalidSplitTab {
                     workspace_id,
                     tab_id,
@@ -551,8 +701,8 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
             if workspace.split_enabled {
                 if let Some(secondary) = workspace.secondary_tab_id {
                     let primary = workspace.primary_tab_id;
-                    workspace.set_primary(Some(secondary));
                     workspace.secondary_tab_id = primary;
+                    workspace.set_primary(Some(secondary));
                     ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
                     ops.push(PatchOp::SetActiveTab {
                         workspace_id,
@@ -573,8 +723,11 @@ pub fn apply_intent(state: &mut BrowserState, intent: Intent) -> Result<Vec<Patc
                 .workspaces
                 .get_mut(&workspace_id)
                 .ok_or(ReduceError::WorkspaceNotFound(workspace_id))?;
-            workspace.split_ratio = ratio.clamp(0.25, 0.75);
-            ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
+            let ratio = ratio.clamp(0.25, 0.75);
+            if workspace.split_ratio != ratio {
+                workspace.split_ratio = ratio;
+                ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
+            }
         }
         Intent::RecordHistory {
             profile_id,
@@ -684,6 +837,7 @@ fn create_tab(
             pinned: false,
             locked: false,
             muted: false,
+            tag: String::new(),
             favicon_id,
             status: TabStatus::Open,
             loading: false,
@@ -727,25 +881,119 @@ fn activate_primary(
         .expect("tab workspace exists");
     if workspace.secondary_tab_id == Some(tab_id) {
         workspace.secondary_tab_id = workspace.primary_tab_id;
+        workspace.set_primary(Some(tab_id));
+        ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
+    } else if workspace.primary_tab_id != Some(tab_id) {
+        // The order and secondary pane didn't change. Keep the hot path
+        // independent of the number of pages in this workspace.
+        workspace.set_primary(Some(tab_id));
+        ops.push(PatchOp::SetActiveTab {
+            workspace_id,
+            tab_id: Some(tab_id),
+        });
     }
-    workspace.set_primary(Some(tab_id));
-    ops.push(PatchOp::UpsertWorkspace(workspace.clone()));
-    ops.push(PatchOp::SetActiveTab {
-        workspace_id,
-        tab_id: Some(tab_id),
-    });
     let profile = state
         .profiles
         .get_mut(&profile_id)
         .expect("tab profile exists");
-    profile.active_workspace_id = Some(workspace_id);
-    ops.push(PatchOp::UpsertProfile(profile.clone()));
-    state.active_profile_id = Some(profile_id);
-    ops.push(PatchOp::SetActiveProfile { profile_id });
-    ops.push(PatchOp::SetActiveWorkspace {
-        profile_id,
-        workspace_id,
-    });
+    if profile.active_workspace_id != Some(workspace_id) {
+        profile.active_workspace_id = Some(workspace_id);
+        ops.push(PatchOp::SetActiveWorkspace {
+            profile_id,
+            workspace_id,
+        });
+    }
+    if state.active_profile_id != Some(profile_id) {
+        state.active_profile_id = Some(profile_id);
+        ops.push(PatchOp::SetActiveProfile { profile_id });
+    }
+    Ok(())
+}
+
+fn complete_selection(
+    state: &mut BrowserState,
+    tab_ids: Vec<TabId>,
+    completed_at_ms: i64,
+    ops: &mut Vec<PatchOp>,
+) -> Result<(), ReduceError> {
+    let workspace_id = state
+        .active_workspace_id()
+        .ok_or(ReduceError::InvalidWorkspace)?;
+    let selected: BTreeSet<_> = tab_ids.into_iter().collect();
+    for id in &selected {
+        let tab = state.tabs.get(id).ok_or(ReduceError::TabNotFound(*id))?;
+        if tab.workspace_id != workspace_id || !tab.status.is_open() {
+            return Err(ReduceError::InvalidSelection);
+        }
+        if tab.locked {
+            return Err(ReduceError::TabLocked(*id));
+        }
+    }
+    if selected.is_empty() {
+        return Ok(());
+    }
+    if selected.len() == 1 {
+        complete_tab(
+            state,
+            *selected.first().unwrap(),
+            completed_at_ms,
+            false,
+            ops,
+        )?;
+    } else {
+        // The DFS order lets each child reuse its parent's surviving ancestor.
+        let workspace = &state.workspaces[&workspace_id];
+        let order = workspace.tab_order.clone();
+        let primary = workspace.primary_tab_id;
+        let mut next_primary = None;
+        let mut before_primary = true;
+        let mut following = None;
+        let mut parents = BTreeMap::new();
+        let mut positions = BTreeMap::new();
+        for id in order {
+            let tab = state.tabs.get_mut(&id).expect("ordered tab");
+            let parent = tab.parent_tab_id;
+            let promoted = parent.and_then(|id| parents.get(&id).copied().unwrap_or(Some(id)));
+            let position = positions.entry(parent).or_insert(0);
+            if selected.contains(&id) {
+                parents.insert(id, promoted);
+                tab.status = TabStatus::Done {
+                    completed_at_ms,
+                    restore: RestorePosition {
+                        parent_tab_id: parent,
+                        sibling_index: *position,
+                    },
+                };
+                tab.runtime_state = TabRuntimeState::Discarded;
+                ops.push(PatchOp::UpsertTab(tab.clone()));
+            } else {
+                if before_primary {
+                    next_primary = Some(id);
+                } else {
+                    following.get_or_insert(id);
+                }
+                if promoted != parent {
+                    tab.parent_tab_id = promoted;
+                    ops.push(PatchOp::UpsertTab(tab.clone()));
+                }
+            }
+            before_primary &= Some(id) != primary;
+            *position += 1;
+        }
+        let workspace = state
+            .workspaces
+            .get_mut(&workspace_id)
+            .expect("active workspace");
+        workspace.tab_order.retain(|id| !selected.contains(id));
+        if primary.is_some_and(|id| selected.contains(&id)) {
+            workspace.set_primary(following.or(next_primary));
+        }
+        rebuild_workspace_order(state, workspace_id);
+        ops.push(PatchOp::UpsertWorkspace(
+            state.workspaces[&workspace_id].clone(),
+        ));
+    }
+    prune_archive(state, completed_at_ms, ops);
     Ok(())
 }
 
@@ -852,7 +1100,22 @@ fn restore_tab(
         .cloned()
         .ok_or(ReduceError::TabNotFound(tab_id))?;
     let restore = match tab.status {
-        TabStatus::Done { restore, .. } | TabStatus::Snoozed { restore, .. } => restore,
+        TabStatus::Done {
+            completed_at_ms,
+            mut restore,
+        } => {
+            // A batch records original positions in one pass. Earlier siblings
+            // in the same batch still awaiting undo don't occupy slots yet.
+            let absent = state.tabs.values().filter(|sibling| {
+                sibling.workspace_id == tab.workspace_id
+                    && matches!(sibling.status, TabStatus::Done { completed_at_ms: time, restore: other }
+                        if time == completed_at_ms && other.parent_tab_id == restore.parent_tab_id
+                            && other.sibling_index < restore.sibling_index)
+            }).count();
+            restore.sibling_index = restore.sibling_index.saturating_sub(absent);
+            restore
+        }
+        TabStatus::Snoozed { restore, .. } => restore,
         TabStatus::Open => return Err(ReduceError::TabNotOpen(tab_id)),
     };
     let parent = restore.parent_tab_id.filter(|parent_id| {
@@ -870,14 +1133,75 @@ fn restore_tab(
         parent,
         restore.sibling_index,
     );
+    if make_active {
+        activate_primary(state, tab_id, ops)?;
+    }
     ops.push(PatchOp::UpsertTab(state.tabs[&tab_id].clone()));
     ops.push(PatchOp::UpsertWorkspace(
         state.workspaces[&tab.workspace_id].clone(),
     ));
-    if make_active {
-        activate_primary(state, tab_id, ops)?;
-    }
     Ok(())
+}
+
+fn place_tab(
+    state: &mut BrowserState,
+    tab_id: TabId,
+    placement: PagePlacement,
+    ops: &mut Vec<PatchOp>,
+) -> Result<(), ReduceError> {
+    let tab = state
+        .tabs
+        .get(&tab_id)
+        .ok_or(ReduceError::TabNotFound(tab_id))?;
+    if Some(tab.workspace_id) != state.active_workspace_id() {
+        return Err(ReduceError::InvalidSelection);
+    }
+    let placement = match placement {
+        PagePlacement::Indent => {
+            let siblings = open_siblings(state, tab.workspace_id, tab.parent_tab_id);
+            let target = siblings
+                .iter()
+                .position(|id| *id == tab_id)
+                .and_then(|position| position.checked_sub(1))
+                .map(|index| siblings[index])
+                .ok_or(ReduceError::InvalidSelection)?;
+            PagePlacement::Inside { target }
+        }
+        PagePlacement::Outdent => PagePlacement::After {
+            target: tab.parent_tab_id.ok_or(ReduceError::InvalidSelection)?,
+        },
+        other => other,
+    };
+    let (workspace, parent, anchor) = match placement {
+        PagePlacement::Workspace { workspace_id } => (workspace_id, None, None),
+        PagePlacement::Inside { target } => (tab.workspace_id, Some(target), None),
+        PagePlacement::Before { target } | PagePlacement::After { target } => {
+            let sibling = state
+                .tabs
+                .get(&target)
+                .ok_or(ReduceError::TabNotFound(target))?;
+            (tab.workspace_id, sibling.parent_tab_id, Some(target))
+        }
+        _ => unreachable!(),
+    };
+    let mut siblings = open_siblings(state, workspace, parent);
+    siblings.retain(|id| *id != tab_id);
+    let pinned = siblings
+        .iter()
+        .take_while(|id| state.tabs[id].pinned)
+        .count();
+    let index = match anchor {
+        Some(id) => {
+            let index = siblings
+                .iter()
+                .position(|target| *target == id)
+                .ok_or(ReduceError::InvalidSelection)?;
+            index + usize::from(matches!(placement, PagePlacement::After { .. }))
+        }
+        None if tab.pinned => pinned,
+        None => siblings.len(),
+    };
+    move_tab_tree(state, tab_id, workspace, parent, index, ops)
 }
 
 fn move_tab_tree(
@@ -942,16 +1266,18 @@ fn move_tab_tree(
     let source_workspace_id = tab.workspace_id;
     if let Some(source) = state.workspaces.get_mut(&source_workspace_id) {
         source.tab_order.retain(|id| !subtree.contains(id));
-        if source
-            .secondary_tab_id
-            .is_some_and(|id| subtree.contains(&id))
+        if source_workspace_id != target_workspace_id
+            && source
+                .secondary_tab_id
+                .is_some_and(|id| subtree.contains(&id))
         {
             source.secondary_tab_id = None;
             source.split_enabled = false;
         }
-        if source
-            .primary_tab_id
-            .is_some_and(|id| subtree.contains(&id))
+        if source_workspace_id != target_workspace_id
+            && source
+                .primary_tab_id
+                .is_some_and(|id| subtree.contains(&id))
         {
             let next = source.tab_order.first().copied();
             source.set_primary(next);
@@ -973,8 +1299,16 @@ fn move_tab_tree(
         parent_tab_id,
         sibling_index,
     );
-    rebuild_workspace_order(state, source_workspace_id);
-    rebuild_workspace_order(state, target_workspace_id);
+    if source_workspace_id != target_workspace_id {
+        rebuild_workspace_order(state, source_workspace_id);
+        let target = state
+            .workspaces
+            .get_mut(&target_workspace_id)
+            .expect("validated workspace");
+        if target.primary_tab_id.is_none() {
+            target.set_primary(Some(tab_id));
+        }
+    }
     ops.push(PatchOp::UpsertWorkspace(
         state.workspaces[&source_workspace_id].clone(),
     ));
@@ -1295,6 +1629,8 @@ fn prune_archive(state: &mut BrowserState, now_ms: i64, ops: &mut Vec<PatchOp>) 
 fn enforce_lifecycle_policy(state: &mut BrowserState, ops: &mut Vec<PatchOp>) {
     state.prune_warm_lru();
     let active_profile = state.active_profile_id;
+    let active_workspace = state.active_workspace_id();
+    state.warm_lru.retain(|id, _| Some(*id) == active_profile);
     let visible = state.visible_tab_ids();
     if let Some(profile_id) = active_profile {
         for tab_id in &visible {
@@ -1305,17 +1641,29 @@ fn enforce_lifecycle_policy(state: &mut BrowserState, ops: &mut Vec<PatchOp>) {
     let warm: BTreeSet<_> = active_profile
         .and_then(|profile| state.warm_lru.get(&profile))
         .map(|lru| {
-            lru.iter()
+            let eligible = lru
+                .iter()
                 .rev()
                 .copied()
                 .filter(|id| !visible.contains(id))
-                .filter(|id| state.tabs.get(id).is_some_and(|tab| tab.status.is_open()))
+                .filter(|id| {
+                    state
+                        .tabs
+                        .get(id)
+                        .is_some_and(|tab| tab.runtime_state.is_live())
+                });
+            eligible
+                .clone()
+                .filter(|id| Some(state.tabs[id].workspace_id) == active_workspace)
+                .chain(eligible.filter(|id| Some(state.tabs[id].workspace_id) != active_workspace))
                 .take(warm_budget)
                 .collect()
         })
         .unwrap_or_default();
 
-    let active_workspace = state.active_workspace_id();
+    for entries in state.warm_lru.values_mut() {
+        entries.retain(|id| warm.contains(id) || visible.contains(id));
+    }
     let secondary = active_workspace
         .and_then(|id| state.workspaces.get(&id))
         .filter(|workspace| workspace.split_enabled)
@@ -1347,6 +1695,11 @@ fn enforce_lifecycle_policy(state: &mut BrowserState, ops: &mut Vec<PatchOp>) {
             TabRuntimeState::Discarded
         };
         if tab.runtime_state != desired {
+            if desired == TabRuntimeState::Discarded {
+                tab.loading = false;
+                tab.can_go_back = false;
+                tab.can_go_forward = false;
+            }
             tab.runtime_state = desired;
             ops.push(PatchOp::UpsertTab(tab.clone()));
         }
@@ -1431,6 +1784,16 @@ fn deduplicate_upserts(ops: Vec<PatchOp>) -> Vec<PatchOp> {
             }
             PatchOp::UpsertTab(value) => {
                 last_tab.insert(value.id, value);
+            }
+            PatchOp::RemoveTab {
+                tab_id,
+                workspace_id,
+            } => {
+                last_tab.remove(&tab_id);
+                passthrough.push(PatchOp::RemoveTab {
+                    tab_id,
+                    workspace_id,
+                });
             }
             other => passthrough.push(other),
         }
@@ -1844,6 +2207,194 @@ mod tests {
                 .count(),
             ARCHIVE_MAX_ENTRIES_PER_PROFILE
         );
+    }
+
+    #[test]
+    fn undoing_a_completed_range_preserves_the_position_of_each_page() {
+        let (mut state, _, workspace) = state();
+        let [a, b, c, d, e] = ["a", "b", "c", "d", "e"]
+            .map(|key| new_tab(&mut state, workspace, &format!("https://{key}.test")));
+        apply_intent(
+            &mut state,
+            Intent::CompleteTabs {
+                tab_ids: vec![b, c, d],
+                completed_at_ms: 10,
+            },
+        )
+        .unwrap();
+        for order in [vec![a, d, e], vec![a, c, d, e], vec![a, b, c, d, e]] {
+            let ops = apply_intent(&mut state, Intent::ReopenLast).unwrap();
+            assert_eq!(state.workspaces[&workspace].tab_order, order);
+            assert!(ops
+                .iter()
+                .any(|op| matches!(op, PatchOp::UpsertWorkspace(ws)
+                if ws == &state.workspaces[&workspace])));
+        }
+    }
+
+    #[test]
+    fn moving_into_empty_workspace_selects_the_page_without_switching() {
+        let (mut state, profile, source) = state();
+        let target = state.add_workspace(profile, "Empty").unwrap();
+        let a = new_tab(&mut state, source, "https://a.test");
+        let b = new_tab(&mut state, source, "https://b.test");
+        let ops = apply_intent(&mut state, Intent::ActivateTab { tab_id: a }).unwrap();
+        assert!(ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::SetActiveTab { .. })));
+        assert!(!ops
+            .iter()
+            .any(|op| matches!(op, PatchOp::UpsertWorkspace(_) | PatchOp::UpsertProfile(_))));
+        apply_intent(
+            &mut state,
+            Intent::PlaceTab {
+                tab_id: a,
+                placement: PagePlacement::Workspace {
+                    workspace_id: target,
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(state.active_workspace_id(), Some(source));
+        assert_eq!(state.visible_tab_ids(), BTreeSet::from([b]));
+        assert_eq!(state.workspaces[&target].primary_tab_id, Some(a));
+    }
+
+    #[test]
+    fn placing_and_completing_pages_preserve_two_distinct_panes() {
+        let (mut state, _, workspace_id) = state();
+        let a = new_tab(&mut state, workspace_id, "https://a.test");
+        let b = new_tab(&mut state, workspace_id, "https://b.test");
+        let c = new_tab(&mut state, workspace_id, "https://c.test");
+        apply_intent(
+            &mut state,
+            Intent::SetSecondaryTab {
+                workspace_id,
+                tab_id: b,
+            },
+        )
+        .unwrap();
+        apply_intent(
+            &mut state,
+            Intent::PlaceTab {
+                tab_id: b,
+                placement: PagePlacement::Indent,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.tabs[&b].parent_tab_id, Some(a));
+        assert_eq!(state.visible_tab_ids(), BTreeSet::from([b, c]));
+        apply_intent(
+            &mut state,
+            Intent::PlaceTab {
+                tab_id: b,
+                placement: PagePlacement::Outdent,
+            },
+        )
+        .unwrap();
+        apply_intent(&mut state, Intent::SwapSplit { workspace_id }).unwrap();
+        assert_eq!(state.workspaces[&workspace_id].primary_tab_id, Some(b));
+        assert!(state.workspaces[&workspace_id].split_enabled);
+        apply_intent(
+            &mut state,
+            Intent::CompleteTab {
+                tab_id: b,
+                completed_at_ms: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.workspaces[&workspace_id].primary_tab_id, Some(c));
+        assert!(!state.workspaces[&workspace_id].split_enabled);
+        assert_eq!(state.workspaces[&workspace_id].secondary_tab_id, None);
+    }
+
+    #[test]
+    fn clean_preserves_locked_and_pinned_pages_and_reopen_is_profile_scoped() {
+        let (mut state, profile_id, workspace_id) = state();
+        let a = new_tab(&mut state, workspace_id, "https://a.test");
+        let b = new_tab(&mut state, workspace_id, "https://b.test");
+        let c = new_tab(&mut state, workspace_id, "https://c.test");
+        let d = new_tab(&mut state, workspace_id, "https://d.test");
+        apply_intent(
+            &mut state,
+            Intent::PlaceTab {
+                tab_id: b,
+                placement: PagePlacement::Inside { target: a },
+            },
+        )
+        .unwrap();
+        apply_intent(
+            &mut state,
+            Intent::SetTabLocked {
+                tab_id: b,
+                locked: true,
+            },
+        )
+        .unwrap();
+        apply_intent(
+            &mut state,
+            Intent::PinTab {
+                tab_id: c,
+                pinned: true,
+            },
+        )
+        .unwrap();
+        apply_intent(
+            &mut state,
+            Intent::CleanWorkspace {
+                workspace_id,
+                completed_at_ms: 100,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.workspaces[&workspace_id].tab_order, vec![c, b]);
+        assert_eq!(state.tabs[&b].parent_tab_id, None);
+        assert_eq!(state.workspaces[&workspace_id].primary_tab_id, Some(b));
+        apply_intent(
+            &mut state,
+            Intent::NewProfile {
+                name: "Second".into(),
+            },
+        )
+        .unwrap();
+        assert!(apply_intent(&mut state, Intent::ReopenLast)
+            .unwrap()
+            .is_empty());
+        apply_intent(&mut state, Intent::SwitchProfile { profile_id }).unwrap();
+        apply_intent(&mut state, Intent::ReopenLast).unwrap();
+        assert_eq!(state.workspaces[&workspace_id].primary_tab_id, Some(d));
+    }
+
+    #[test]
+    fn only_committed_pages_can_become_warm_and_local_pages_stay_first() {
+        let (mut state, profile_id, first) = state();
+        let second = state.add_workspace(profile_id, "Other").unwrap();
+        let a = new_tab(&mut state, first, "https://a.test");
+        let b = new_tab(&mut state, second, "https://b.test");
+        let c = new_tab(&mut state, first, "https://c.test");
+        apply_intent(
+            &mut state,
+            Intent::SettingSet {
+                key: WARM_POOL_BUDGET_KEY.into(),
+                value: SettingValue::Int(1),
+            },
+        )
+        .unwrap();
+        assert_eq!(state.tabs[&a].runtime_state, TabRuntimeState::Warm);
+        assert_eq!(state.tabs[&b].runtime_state, TabRuntimeState::Discarded);
+        apply_intent(&mut state, Intent::ActivateTab { tab_id: b }).unwrap();
+        assert_eq!(state.tabs[&b].runtime_state, TabRuntimeState::Restoring);
+        apply_intent(&mut state, Intent::ActivateTab { tab_id: c }).unwrap();
+        assert_eq!(state.tabs[&b].runtime_state, TabRuntimeState::Discarded);
+        apply_intent(
+            &mut state,
+            Intent::TabFrameCommitted {
+                tab_id: b,
+                generation: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(state.tabs[&b].runtime_state, TabRuntimeState::Discarded);
     }
 
     #[test]

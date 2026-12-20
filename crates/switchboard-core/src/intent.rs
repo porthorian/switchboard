@@ -10,11 +10,27 @@ pub enum ClearHistoryScope {
     All,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PagePlacement {
+    Before { target: TabId },
+    After { target: TabId },
+    Inside { target: TabId },
+    Workspace { workspace_id: WorkspaceId },
+    Indent,
+    Outdent,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Intent {
     #[serde(skip)]
-    ObserveTabFavicon { tab_id: TabId, page_url: String, icon_url: String, png: Vec<u8> },
+    ObserveTabFavicon {
+        tab_id: TabId,
+        page_url: String,
+        icon_url: String,
+        png: Vec<u8>,
+    },
     UiReady {
         ui_version: String,
     },
@@ -97,6 +113,18 @@ pub enum Intent {
     RestoreTab {
         tab_id: TabId,
     },
+    RestoreAndActivate {
+        tab_id: TabId,
+    },
+    ReopenLast,
+    CleanWorkspace {
+        workspace_id: WorkspaceId,
+        completed_at_ms: i64,
+    },
+    CompleteTabs {
+        tab_ids: Vec<TabId>,
+        completed_at_ms: i64,
+    },
     SnoozeTab {
         tab_id: TabId,
         wake_at_ms: i64,
@@ -118,6 +146,18 @@ pub enum Intent {
         tab_id: TabId,
         locked: bool,
     },
+    SetTabMuted {
+        tab_id: TabId,
+        muted: bool,
+    },
+    TagTab {
+        tab_id: TabId,
+        tag: String,
+    },
+    PlaceTab {
+        tab_id: TabId,
+        placement: PagePlacement,
+    },
     ActivateTab {
         tab_id: TabId,
     },
@@ -135,6 +175,17 @@ pub enum Intent {
     NewWorkspace {
         profile_id: ProfileId,
         name: String,
+    },
+    SaveWorkspace {
+        profile_id: ProfileId,
+        workspace_id: Option<WorkspaceId>,
+        name: String,
+        icon: String,
+        color: u8,
+    },
+    ReorderWorkspace {
+        workspace_id: WorkspaceId,
+        before: Option<WorkspaceId>,
     },
     RenameWorkspace {
         workspace_id: WorkspaceId,

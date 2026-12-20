@@ -4,24 +4,19 @@ use std::error::Error;
 use std::fmt::{Display, Formatter, Result as FmtResult};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[cfg(test)]
-use std::convert::Infallible;
-#[cfg(test)]
-use switchboard_core::NoopPersistence;
 use switchboard_core::{
-    BrowserState, Engine, EngineError, Intent, Patch, ProfileId, SettingValue, TabId,
-    TabRuntimeState, TabStatus, WorkspaceId,
+    BrowserState, Engine, EngineError, Intent, Patch, Persistence, ProfileId, SettingValue, TabId,
+    TabRuntimeState, WorkspaceId,
 };
 
 use crate::bridge::{
-    encode_server_message, SearchResult, SearchResultKind, ServerEnvelope, ServerMessage,
-    UiCommand, UiSnapshot, BRIDGE_PROTOCOL_VERSION, MAX_SEARCH_RESULTS,
+    encode_server_message, ServerEnvelope, ServerMessage, UiCommand, UiSnapshot,
+    BRIDGE_PROTOCOL_VERSION, MAX_SEARCH_RESULTS,
 };
 use crate::host::{
     install_content_event_handler, install_ui_command_handler, install_window_event_handler,
     CefHost, ContentEvent, ContentViewId, UiViewId, WindowEvent, WindowId, WindowSize,
 };
-#[cfg(not(test))]
 use crate::persistence::{AppPersistence, AppPersistenceError};
 
 const UI_SHELL_URL_BASE: &str = "app://ui";
@@ -39,21 +34,14 @@ const WINDOW_MIN_WIDTH: u32 = 640;
 const WINDOW_MIN_HEIGHT: u32 = 480;
 
 #[cfg(test)]
-type RuntimePersistence = NoopPersistence;
-#[cfg(not(test))]
-type RuntimePersistence = AppPersistence;
-
-#[cfg(test)]
-type RuntimePersistenceError = Infallible;
-#[cfg(not(test))]
-type RuntimePersistenceError = AppPersistenceError;
+mod workload;
 
 #[derive(Debug)]
 #[cfg_attr(test, allow(dead_code))]
 pub enum RuntimeError<HError> {
     PersistenceInit(String),
     Host(HError),
-    Engine(EngineError<RuntimePersistenceError>),
+    Engine(EngineError<AppPersistenceError>),
     NoActiveWorkspace,
     NoActiveProfile,
     BlockedContentNavigation(String),
@@ -70,6 +58,7 @@ struct ContentBinding {
 struct LiveTabBinding {
     content: ContentBinding,
     last_url: String,
+    muted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +69,7 @@ struct PendingRestore {
 }
 
 pub struct AppRuntime<H: CefHost> {
-    engine: Engine<RuntimePersistence>,
+    engine: Engine<AppPersistence>,
     host: H,
     window_id: WindowId,
     ui_view_id: UiViewId,
@@ -91,22 +80,35 @@ pub struct AppRuntime<H: CefHost> {
 }
 
 impl<H: CefHost + 'static> AppRuntime<H> {
-    pub fn bootstrap(mut host: H, ui_version: &str) -> Result<Self, RuntimeError<H::Error>> {
+    pub fn bootstrap(host: H, ui_version: &str) -> Result<Self, RuntimeError<H::Error>> {
         #[cfg(test)]
-        let (persistence, mut state, revision) = (NoopPersistence, BrowserState::default(), 0);
-
+        let persistence = AppPersistence::open_in_memory();
         #[cfg(not(test))]
-        let (persistence, mut state, revision) = {
-            let persistence = AppPersistence::open_default()
-                .map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?;
-            let loaded = persistence
-                .load()
-                .map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?
-                .unwrap_or_else(|| (BrowserState::default(), 0));
-            (persistence, loaded.0, loaded.1)
-        };
+        let persistence = AppPersistence::open_default();
+        Self::bootstrap_with_persistence(
+            host,
+            ui_version,
+            persistence.map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?,
+        )
+    }
 
+    fn bootstrap_with_persistence(
+        mut host: H,
+        ui_version: &str,
+        mut persistence: AppPersistence,
+    ) -> Result<Self, RuntimeError<H::Error>> {
+        let (mut state, revision) = persistence
+            .load()
+            .map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?
+            .unwrap_or_else(|| (BrowserState::default(), 0));
+        let loaded = state.clone();
         let workspace_id = ensure_bootstrap_state(&mut state);
+        if state != loaded {
+            persistence
+                .commit_changes(&loaded, &state, revision)
+                .map_err(|error| RuntimeError::PersistenceInit(error.to_string()))?;
+        }
+        drop(loaded);
         let initial_window_size = restored_window_size(&state);
         let mut engine = Engine::with_state(persistence, state, revision);
         host.publish_favicons(&engine.state().favicons);
@@ -151,7 +153,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         self.engine.revision()
     }
 
-    pub fn engine(&self) -> &Engine<RuntimePersistence> {
+    pub fn engine(&self) -> &Engine<AppPersistence> {
         &self.engine
     }
 
@@ -167,7 +169,30 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         let runtime_ptr: *mut Self = &mut self;
         install_ui_command_handler(Some(Box::new(move |command| unsafe {
             if let Err(error) = (*runtime_ptr).handle_ui_command(command) {
-                eprintln!("switchboard-app: UI command failed: {error}");
+                let message = match &error {
+                    RuntimeError::BlockedContentNavigation(_) => {
+                        "Use a web address or a search term."
+                    }
+                    RuntimeError::Engine(EngineError::Reduce(
+                        switchboard_core::ReduceError::TabLocked(_),
+                    )) => "Unlock this page first.",
+                    RuntimeError::Engine(EngineError::Reduce(
+                        switchboard_core::ReduceError::AmbiguousKeybinding(_),
+                    )) => "That shortcut is already in use.",
+                    RuntimeError::Engine(EngineError::Reduce(_)) => {
+                        "That action isn’t available for this selection."
+                    }
+                    RuntimeError::Engine(EngineError::Persist(_)) => "Couldn’t save this change.",
+                    _ => "The browser couldn’t complete that action.",
+                };
+                eprintln!("switchboard-app: {message}");
+                let _ = (*runtime_ptr).send_server_message(
+                    None,
+                    ServerMessage::Error {
+                        code: "command_failed".into(),
+                        message: message.into(),
+                    },
+                );
             }
         })));
         install_content_event_handler(Some(Box::new(move |event| unsafe {
@@ -193,13 +218,16 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         command: UiCommand,
     ) -> Result<Patch, RuntimeError<H::Error>> {
         match command {
-            UiCommand::UiReady { .. } => {
-                let _ = self.handle_intent(Intent::WakeSnoozed { now_ms: now_ms() })?;
-                self.send_snapshot(None)?;
-                self.sync_runtime_views()?;
-                Ok(self.empty_patch())
-            }
-            UiCommand::RequestResync { .. } => {
+            UiCommand::UiReady { .. } | UiCommand::RequestResync { .. } => {
+                // The snapshot includes any overdue changes. Do not send a
+                // patch or restore request to a UI without a base revision.
+                if matches!(command, UiCommand::UiReady { .. }) {
+                    let _ = self
+                        .engine
+                        .dispatch(Intent::WakeSnoozed { now_ms: now_ms() })
+                        .map_err(RuntimeError::Engine)?;
+                }
+                self.pending_restores.clear();
                 self.send_snapshot(None)?;
                 self.sync_runtime_views()?;
                 Ok(self.empty_patch())
@@ -208,10 +236,90 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 self.commit_restored_frame(TabId(tab_id), generation)
             }
             UiCommand::Search { query, limit } => {
-                let results = self.search(&query, limit.unwrap_or(20).min(MAX_SEARCH_RESULTS));
+                let results = crate::search::search(
+                    self.engine.state(),
+                    &query,
+                    limit.unwrap_or(20).min(MAX_SEARCH_RESULTS),
+                );
                 self.send_server_message(None, ServerMessage::SearchResults { query, results })?;
                 Ok(self.empty_patch())
             }
+            UiCommand::SubmitAddress { text, tab_id } => {
+                let (url, _) = crate::search::address(self.engine.state(), &text)
+                    .ok_or_else(|| RuntimeError::BlockedContentNavigation(text))?;
+                if let Some(tab_id) = tab_id {
+                    if !self.engine.state().visible_tab_ids().contains(&tab_id) {
+                        return Ok(self.empty_patch());
+                    }
+                    return self.handle_intent(Intent::Navigate { tab_id, url });
+                }
+                self.handle_ui_command(UiCommand::NavigateActive { url })
+            }
+            UiCommand::SetPanels { left, right } => {
+                self.host
+                    .set_panels(left, right)
+                    .map_err(RuntimeError::Host)?;
+                self.layout_visible_views()?;
+                Ok(self.empty_patch())
+            }
+            UiCommand::FindInPage {
+                text,
+                backwards,
+                find_next,
+            } => {
+                if let Some(binding) = self.active_binding() {
+                    self.host
+                        .find_in_page(binding.view_id, &text, backwards, find_next)
+                        .map_err(RuntimeError::Host)?;
+                }
+                Ok(self.empty_patch())
+            }
+            UiCommand::StopFinding => {
+                if let Some(binding) = self.active_binding() {
+                    self.host
+                        .find_in_page(binding.view_id, "", false, false)
+                        .map_err(RuntimeError::Host)?;
+                }
+                Ok(self.empty_patch())
+            }
+            UiCommand::NewSidePage { url } => {
+                if let Some(source_tab_id) = self.resolve_active_tab_id() {
+                    self.handle_intent(Intent::OpenLinkFromTab {
+                        source_tab_id,
+                        url,
+                        secondary: true,
+                    })
+                } else {
+                    self.handle_ui_command(UiCommand::NavigateActive { url })
+                }
+            }
+            UiCommand::SaveWorkspace {
+                workspace_id,
+                name,
+                icon,
+                color,
+            } => {
+                let profile_id = self
+                    .resolve_active_profile_id()
+                    .ok_or(RuntimeError::NoActiveProfile)?;
+                self.handle_intent(Intent::SaveWorkspace {
+                    profile_id,
+                    workspace_id,
+                    name,
+                    icon,
+                    color,
+                })
+            }
+            UiCommand::CleanWorkspace { workspace_id } => {
+                self.handle_intent(Intent::CleanWorkspace {
+                    workspace_id,
+                    completed_at_ms: now_ms(),
+                })
+            }
+            UiCommand::CompleteTabs { tab_ids } => self.handle_intent(Intent::CompleteTabs {
+                tab_ids,
+                completed_at_ms: now_ms(),
+            }),
             UiCommand::SetUiOverlay { .. }
             | UiCommand::SetBrowserMode { .. }
             | UiCommand::SyncKeybindings { .. } => Ok(self.empty_patch()),
@@ -219,7 +327,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 self.host
                     .set_focus_mode(active)
                     .map_err(RuntimeError::Host)?;
-                self.sync_runtime_views()?;
+                self.layout_visible_views()?;
                 Ok(self.empty_patch())
             }
             UiCommand::OpenLinkFromTab {
@@ -303,17 +411,39 @@ impl<H: CefHost + 'static> AppRuntime<H> {
 
     pub fn handle_intent(&mut self, intent: Intent) -> Result<Patch, RuntimeError<H::Error>> {
         if let Intent::Navigate { url, .. }
+        | Intent::NewTab { url: Some(url), .. }
         | Intent::NewSubtab { url, .. }
         | Intent::OpenLinkFromTab { url, .. } = &intent
         {
-            if url.starts_with("app://") {
+            if !crate::search::allowed_content_url(url) {
                 return Err(RuntimeError::BlockedContentNavigation(url.clone()));
             }
         }
 
+        // Observations describe a change CEF already made. Never send a redirect
+        // back as another LoadURL or re-layout both panes on every title event.
+        let sync_views = !matches!(
+            intent,
+            Intent::ObserveTabUrl { .. }
+                | Intent::ObserveTabTitle { .. }
+                | Intent::ObserveTabLoading { .. }
+                | Intent::ObserveTabNavigationState { .. }
+                | Intent::ObserveTabFavicon { .. }
+                | Intent::RecordHistory { .. }
+                | Intent::ClearHistory { .. }
+                | Intent::RenameTab { .. }
+                | Intent::RenameProfile { .. }
+                | Intent::RenameWorkspace { .. }
+                | Intent::TagTab { .. }
+                | Intent::SetTabLocked { .. }
+                | Intent::PinTab { .. }
+        );
+        let previous_icons = self.engine.state().favicons.clone();
         let patch = self.engine.dispatch(intent).map_err(RuntimeError::Engine)?;
         if !patch.ops.is_empty() {
-            self.host.publish_favicons(&self.engine.state().favicons);
+            if !std::sync::Arc::ptr_eq(&previous_icons, &self.engine.state().favicons) {
+                self.host.publish_favicons(&self.engine.state().favicons);
+            }
             self.send_server_message(
                 None,
                 ServerMessage::Patch {
@@ -321,7 +451,9 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 },
             )?;
         }
-        self.sync_runtime_views()?;
+        if sync_views && !patch.ops.is_empty() {
+            self.sync_runtime_views()?;
+        }
         Ok(patch)
     }
 
@@ -350,7 +482,9 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             | ContentEvent::TitleChanged {
                 tab_id, generation, ..
             }
-            | ContentEvent::FaviconLoaded { tab_id, generation, .. }
+            | ContentEvent::FaviconLoaded {
+                tab_id, generation, ..
+            }
             | ContentEvent::LoadingChanged {
                 tab_id, generation, ..
             }
@@ -386,8 +520,26 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         }
 
         let intent = match event {
-            ContentEvent::FaviconLoaded { page_url, icon_url, png, .. } => Intent::ObserveTabFavicon { tab_id, page_url, icon_url, png },
-            ContentEvent::UrlChanged { url, .. } => Intent::ObserveTabUrl { tab_id, url },
+            ContentEvent::FaviconLoaded {
+                page_url,
+                icon_url,
+                png,
+                ..
+            } => Intent::ObserveTabFavicon {
+                tab_id,
+                page_url,
+                icon_url,
+                png,
+            },
+            ContentEvent::UrlChanged { url, .. } => {
+                if !crate::search::allowed_content_url(&url) {
+                    return Ok(self.empty_patch());
+                }
+                if let Some(binding) = self.tab_bindings.get_mut(&tab_id) {
+                    binding.last_url = url.clone();
+                }
+                Intent::ObserveTabUrl { tab_id, url }
+            }
             ContentEvent::TitleChanged { title, .. } => Intent::ObserveTabTitle { tab_id, title },
             ContentEvent::LoadingChanged { is_loading, .. } => {
                 Intent::ObserveTabLoading { tab_id, is_loading }
@@ -414,6 +566,10 @@ impl<H: CefHost + 'static> AppRuntime<H> {
     ) -> Result<Patch, RuntimeError<H::Error>> {
         match event {
             WindowEvent::Resized { width, height } => self.persist_window_size(width, height),
+            WindowEvent::LiveResize => {
+                self.layout_visible_views()?;
+                Ok(self.empty_patch())
+            }
         }
     }
 
@@ -503,7 +659,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         let active_profile_id = self.resolve_active_profile_id();
         let active_workspace = self
             .resolve_active_workspace_id()
-            .and_then(|id| self.engine.state().workspaces.get(&id).cloned());
+            .and_then(|id| self.engine.state().workspaces.get(&id));
         let primary_tab_id = active_workspace
             .as_ref()
             .and_then(|workspace| workspace.primary_tab_id);
@@ -512,7 +668,7 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             .filter(|workspace| workspace.split_enabled)
             .and_then(|workspace| workspace.secondary_tab_id);
 
-        let desired_live_tabs: Vec<(TabId, ProfileId, String)> = self
+        let desired_live_tabs: Vec<_> = self
             .engine
             .state()
             .tabs
@@ -526,11 +682,11 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                         | TabRuntimeState::Restoring
                 )
             })
-            .map(|tab| (tab.id, tab.profile_id, tab.url.clone()))
+            .map(|tab| (tab.id, tab.profile_id, tab.url.clone(), tab.muted))
             .collect();
         let desired_live_ids: BTreeSet<TabId> = desired_live_tabs
             .iter()
-            .map(|(tab_id, _, _)| *tab_id)
+            .map(|(tab_id, ..)| *tab_id)
             .collect();
         self.pending_restores
             .retain(|tab_id, _| desired_live_ids.contains(tab_id));
@@ -550,9 +706,15 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         }
 
         let mut restore_requests = Vec::new();
-        for (tab_id, profile_id, url) in desired_live_tabs {
+        for (tab_id, profile_id, url, muted) in desired_live_tabs {
             match self.tab_bindings.get(&tab_id).cloned() {
                 Some(existing) => {
+                    if existing.muted != muted {
+                        self.host
+                            .set_content_muted(existing.content.view_id, muted)
+                            .map_err(RuntimeError::Host)?;
+                        self.tab_bindings.get_mut(&tab_id).unwrap().muted = muted;
+                    }
                     if existing.last_url != url {
                         self.host
                             .navigate_content_view(existing.content.view_id, tab_id, &url)
@@ -564,24 +726,24 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                     }
                 }
                 None => {
-                    let pending = self.pending_restores.entry(tab_id).or_insert_with(|| {
-                        let generation = self.next_browser_generation;
-                        self.next_browser_generation =
-                            self.next_browser_generation.saturating_add(1);
+                    if (Some(tab_id) != primary_tab_id && Some(tab_id) != secondary_tab_id)
+                        || self.pending_restores.get(&tab_id).is_some_and(|pending| {
+                            pending.profile_id == profile_id && pending.url == url
+                        })
+                    {
+                        continue;
+                    }
+                    let generation = self.next_browser_generation;
+                    self.next_browser_generation = generation.saturating_add(1);
+                    self.pending_restores.insert(
+                        tab_id,
                         PendingRestore {
                             profile_id,
                             generation,
-                            url: url.clone(),
-                        }
-                    });
-                    if pending.profile_id != profile_id || pending.url != url {
-                        pending.profile_id = profile_id;
-                        pending.url = url;
-                        pending.generation = self.next_browser_generation;
-                        self.next_browser_generation =
-                            self.next_browser_generation.saturating_add(1);
-                    }
-                    restore_requests.push((tab_id, pending.generation));
+                            url,
+                        },
+                    );
+                    restore_requests.push((tab_id, generation));
                 }
             }
         }
@@ -603,6 +765,17 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 .map_err(RuntimeError::Host)?;
         }
 
+        self.layout_visible_views()
+    }
+
+    fn layout_visible_views(&mut self) -> Result<(), RuntimeError<H::Error>> {
+        let active_workspace = self
+            .resolve_active_workspace_id()
+            .and_then(|id| self.engine.state().workspaces.get(&id));
+        let primary_tab_id = active_workspace.and_then(|w| w.primary_tab_id);
+        let secondary_tab_id = active_workspace
+            .filter(|w| w.split_enabled)
+            .and_then(|w| w.secondary_tab_id);
         let primary_view = primary_tab_id
             .and_then(|tab_id| self.tab_bindings.get(&tab_id))
             .map(|binding| binding.content.view_id);
@@ -610,10 +783,9 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             .and_then(|tab_id| self.tab_bindings.get(&tab_id))
             .map(|binding| binding.content.view_id);
         let ratio = active_workspace
-            .as_ref()
             .map(|workspace| workspace.split_ratio)
             .unwrap_or(0.5);
-        let split_enabled = active_workspace.as_ref().is_some_and(|workspace| {
+        let split_enabled = active_workspace.is_some_and(|workspace| {
             workspace.split_enabled && workspace.secondary_tab_id.is_some()
         });
         self.host
@@ -632,16 +804,11 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             return Ok(self.empty_patch());
         };
         if pending.generation != generation
+            || !self.engine.state().visible_tab_ids().contains(&tab_id)
             || !self.engine.state().tabs.get(&tab_id).is_some_and(|tab| {
                 tab.profile_id == pending.profile_id
                     && tab.url == pending.url
-                    && matches!(
-                        tab.runtime_state,
-                        TabRuntimeState::Active
-                            | TabRuntimeState::Secondary
-                            | TabRuntimeState::Warm
-                            | TabRuntimeState::Restoring
-                    )
+                    && tab.runtime_state == TabRuntimeState::Restoring
             })
         {
             return Ok(self.empty_patch());
@@ -649,7 +816,6 @@ impl<H: CefHost + 'static> AppRuntime<H> {
         if self.host.has_live_content_browser(tab_id) {
             return Ok(self.empty_patch());
         }
-        self.pending_restores.remove(&tab_id);
         let view_id = self
             .host
             .create_content_view(
@@ -660,6 +826,19 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                 &pending.url,
             )
             .map_err(RuntimeError::Host)?;
+        let patch = match self
+            .engine
+            .dispatch(Intent::TabFrameCommitted { tab_id, generation })
+        {
+            Ok(patch) => patch,
+            Err(error) => {
+                self.host
+                    .destroy_content_view(view_id)
+                    .map_err(RuntimeError::Host)?;
+                return Err(RuntimeError::Engine(error));
+            }
+        };
+        self.pending_restores.remove(&tab_id);
         self.tab_bindings.insert(
             tab_id,
             LiveTabBinding {
@@ -669,12 +848,9 @@ impl<H: CefHost + 'static> AppRuntime<H> {
                     generation,
                 },
                 last_url: pending.url,
+                muted: false,
             },
         );
-        let patch = self
-            .engine
-            .dispatch(Intent::TabFrameCommitted { tab_id, generation })
-            .map_err(RuntimeError::Engine)?;
         if !patch.ops.is_empty() {
             self.send_server_message(None, ServerMessage::Patch { patch })?;
         }
@@ -731,213 +907,6 @@ impl<H: CefHost + 'static> AppRuntime<H> {
             .send_ui_message(&payload)
             .map_err(RuntimeError::Host)
     }
-
-    fn search(&self, raw_query: &str, limit: usize) -> Vec<SearchResult> {
-        let state = self.engine.state();
-        let trimmed = raw_query.trim();
-        let (mode, query) = if let Some(value) = trimmed.strip_prefix("done:") {
-            ("done", value.trim())
-        } else if let Some(value) = trimmed.strip_prefix("history:") {
-            ("history", value.trim())
-        } else if let Some(value) = trimmed.strip_prefix('>') {
-            ("commands", value.trim())
-        } else {
-            ("all", trimmed)
-        };
-        let needle = query.to_ascii_lowercase();
-        let mut ranked: Vec<(u8, u64, i64, SearchResult)> = Vec::new();
-
-        if mode == "all" || mode == "commands" {
-            for (id, title, subtitle) in [
-                (
-                    "new_workspace",
-                    "New workspace",
-                    "Create a workspace in the active profile",
-                ),
-                (
-                    "show_archive",
-                    "Open archive",
-                    "Restore or permanently delete completed tabs",
-                ),
-                (
-                    "toggle_split",
-                    "Toggle split view",
-                    "Show two tabs side by side",
-                ),
-                (
-                    "toggle_focus",
-                    "Toggle focus mode",
-                    "Hide or show Switchboard chrome",
-                ),
-                (
-                    "open_settings",
-                    "Open settings",
-                    "Configure browser behavior and shortcuts",
-                ),
-                (
-                    "clear_profile_history",
-                    "Clear profile history",
-                    "Remove history for the active profile",
-                ),
-                (
-                    "clear_archive",
-                    "Clear completed tabs",
-                    "Permanently delete unlocked completed tabs in this profile",
-                ),
-            ] {
-                if let Some(score) = match_score(&needle, title, subtitle) {
-                    ranked.push((
-                        score,
-                        0,
-                        0,
-                        SearchResult {
-                            favicon_id: None,
-                            id: format!("command:{id}"),
-                            kind: SearchResultKind::Command,
-                            title: title.into(),
-                            subtitle: subtitle.into(),
-                            url: None,
-                            profile_id: None,
-                            workspace_id: None,
-                            tab_id: None,
-                            command: Some(id.into()),
-                        },
-                    ));
-                }
-            }
-        }
-
-        if mode == "all" {
-            for tab in state.tabs.values().filter(|tab| tab.status.is_open()) {
-                if let Some(score) = match_score(&needle, &tab.title, &tab.url) {
-                    let profile = state
-                        .profiles
-                        .get(&tab.profile_id)
-                        .map(|value| value.name.as_str())
-                        .unwrap_or("Profile");
-                    let workspace = state
-                        .workspaces
-                        .get(&tab.workspace_id)
-                        .map(|value| value.name.as_str())
-                        .unwrap_or("Workspace");
-                    ranked.push((
-                        score.saturating_add(1),
-                        0,
-                        0,
-                        SearchResult {
-                            favicon_id: tab.favicon_id,
-                            id: format!("tab:{}", tab.id.0),
-                            kind: SearchResultKind::OpenTab,
-                            title: display_title(&tab.title, &tab.url),
-                            subtitle: format!("{profile} · {workspace} · {}", tab.url),
-                            url: Some(tab.url.clone()),
-                            profile_id: Some(tab.profile_id),
-                            workspace_id: Some(tab.workspace_id),
-                            tab_id: Some(tab.id),
-                            command: None,
-                        },
-                    ));
-                }
-            }
-        }
-
-        if mode == "done" {
-            for tab in state
-                .tabs
-                .values()
-                .filter(|tab| matches!(tab.status, TabStatus::Done { .. }))
-            {
-                if let Some(score) = match_score(&needle, &tab.title, &tab.url) {
-                    let completed = match tab.status {
-                        TabStatus::Done {
-                            completed_at_ms, ..
-                        } => completed_at_ms,
-                        _ => 0,
-                    };
-                    ranked.push((
-                        score,
-                        0,
-                        completed,
-                        SearchResult {
-                            favicon_id: tab.favicon_id,
-                            id: format!("done:{}", tab.id.0),
-                            kind: SearchResultKind::ArchivedTab,
-                            title: display_title(&tab.title, &tab.url),
-                            subtitle: tab.url.clone(),
-                            url: Some(tab.url.clone()),
-                            profile_id: Some(tab.profile_id),
-                            workspace_id: Some(tab.workspace_id),
-                            tab_id: Some(tab.id),
-                            command: None,
-                        },
-                    ));
-                }
-            }
-        }
-
-        if mode == "all" || mode == "history" {
-            if let Some(profile_id) = state.active_profile_id {
-                if let Some(history) = state.history.get(&profile_id) {
-                    for entry in history {
-                        if let Some(score) = match_score(&needle, &entry.title, &entry.url) {
-                            ranked.push((
-                                score,
-                                entry.visit_count,
-                                entry.last_visit_ms,
-                                SearchResult {
-                                    favicon_id: state.favicon_for_page(profile_id, &entry.url),
-                                    id: format!("history:{}:{}", profile_id.0, entry.last_visit_ms),
-                                    kind: SearchResultKind::History,
-                                    title: display_title(&entry.title, &entry.url),
-                                    subtitle: entry.url.clone(),
-                                    url: Some(entry.url.clone()),
-                                    profile_id: Some(profile_id),
-                                    workspace_id: None,
-                                    tab_id: None,
-                                    command: None,
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-
-        if mode == "all" && !query.is_empty() {
-            let url = web_fallback_url(state, query);
-            ranked.push((
-                0,
-                0,
-                0,
-                SearchResult {
-                    favicon_id: None,
-                    id: "web:fallback".into(),
-                    kind: SearchResultKind::Web,
-                    title: format!("Search the web for “{query}”"),
-                    subtitle: url.clone(),
-                    url: Some(url),
-                    profile_id: state.active_profile_id,
-                    workspace_id: state.active_workspace_id(),
-                    tab_id: None,
-                    command: None,
-                },
-            ));
-        }
-
-        ranked.sort_by(|left, right| {
-            right
-                .0
-                .cmp(&left.0)
-                .then_with(|| right.1.cmp(&left.1))
-                .then_with(|| right.2.cmp(&left.2))
-                .then_with(|| left.3.title.cmp(&right.3.title))
-        });
-        ranked
-            .into_iter()
-            .take(limit)
-            .map(|(_, _, _, result)| result)
-            .collect()
-    }
 }
 
 fn restored_window_size(state: &BrowserState) -> WindowSize {
@@ -959,69 +928,6 @@ fn now_ms() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
-}
-
-fn match_score(needle: &str, title: &str, subtitle: &str) -> Option<u8> {
-    if needle.is_empty() {
-        return Some(1);
-    }
-    let title = title.to_ascii_lowercase();
-    let subtitle = subtitle.to_ascii_lowercase();
-    if title == needle || subtitle == needle {
-        Some(4)
-    } else if title.starts_with(needle) || subtitle.starts_with(needle) {
-        Some(3)
-    } else if title.contains(needle) || subtitle.contains(needle) {
-        Some(2)
-    } else {
-        None
-    }
-}
-
-fn display_title(title: &str, url: &str) -> String {
-    if title.trim().is_empty() {
-        url.to_owned()
-    } else {
-        title.to_owned()
-    }
-}
-
-fn web_fallback_url(state: &BrowserState, query: &str) -> String {
-    let direct = query.trim();
-    if direct.eq_ignore_ascii_case("about:blank")
-        || direct.starts_with("https://")
-        || direct.starts_with("http://")
-    {
-        return direct.to_owned();
-    }
-    if direct.contains('.') && !direct.contains(char::is_whitespace) {
-        return format!("https://{direct}");
-    }
-    let encoded = percent_encode_query(direct);
-    let engine = match state.settings.get(SEARCH_ENGINE_SETTING_KEY) {
-        Some(SettingValue::Text(value)) => value.as_str(),
-        _ => "google",
-    };
-    match engine {
-        "duckduckgo" => format!("https://duckduckgo.com/?q={encoded}"),
-        "bing" => format!("https://www.bing.com/search?q={encoded}"),
-        _ => format!("https://www.google.com/search?q={encoded}"),
-    }
-}
-
-fn percent_encode_query(value: &str) -> String {
-    let mut encoded = String::new();
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-            encoded.push(byte as char);
-        } else if byte == b' ' {
-            encoded.push('+');
-        } else {
-            encoded.push('%');
-            encoded.push_str(&format!("{byte:02X}"));
-        }
-    }
-    encoded
 }
 
 fn setting_int(state: &BrowserState, key: &str) -> Option<i64> {
@@ -1135,19 +1041,16 @@ fn ensure_bootstrap_state(state: &mut BrowserState) -> WorkspaceId {
             }
 
             workspace.active_tab_id = workspace.primary_tab_id;
-            if workspace
-                .secondary_tab_id
-                .is_some_and(|tab_id| !workspace.tab_order.contains(&tab_id))
-            {
+            if workspace.secondary_tab_id.is_some_and(|tab_id| {
+                !workspace.tab_order.contains(&tab_id) || Some(tab_id) == workspace.primary_tab_id
+            }) {
                 workspace.secondary_tab_id = None;
                 workspace.split_enabled = false;
             }
 
-            if let Some(active_tab_id) = workspace.primary_tab_id {
-                if let Some(active_tab) = state.tabs.get_mut(&active_tab_id) {
-                    active_tab.runtime_state = TabRuntimeState::Active;
-                }
-            }
+            // A persisted selection has no native browser until the matching UI frame.
+            workspace.split_enabled &=
+                workspace.primary_tab_id.is_some() && workspace.secondary_tab_id.is_some();
         }
     }
 
@@ -1715,22 +1618,62 @@ mod tests {
     fn stale_favicon_generation_and_page_cannot_change_tab_or_restore_views() {
         let mut runtime = AppRuntime::bootstrap(MockCefHost::default(), "0.1.0").unwrap();
         let workspace_id = runtime.default_workspace_id();
-        runtime.handle_ui_command(UiCommand::NewTab { workspace_id: workspace_id.0, url: Some("https://one.example".into()), make_active: true }).unwrap();
+        runtime
+            .handle_ui_command(UiCommand::NewTab {
+                workspace_id: workspace_id.0,
+                url: Some("https://one.example".into()),
+                make_active: true,
+            })
+            .unwrap();
         commit_pending(&mut runtime);
         let tab_id = runtime.active_tab_id(workspace_id).unwrap();
         let generation = runtime.tab_bindings[&tab_id].content.generation;
         let mut png = vec![0; 33];
-        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"); png[19] = 16; png[23] = 16;
+        png[..16].copy_from_slice(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR");
+        png[19] = 16;
+        png[23] = 16;
         let revision = runtime.revision();
-        let creates = runtime.host().events().iter().filter(|event| matches!(event, HostEvent::ContentViewCreated { .. })).count();
-        for (generation, page_url) in [(generation + 1, "https://one.example"), (generation, "https://old.example")] {
-            let patch = runtime.handle_content_event(ContentEvent::FaviconLoaded { tab_id, generation, page_url: page_url.into(), icon_url: "https://one.example/icon.png".into(), png: png.clone() }).unwrap();
+        let creates = runtime
+            .host()
+            .events()
+            .iter()
+            .filter(|event| matches!(event, HostEvent::ContentViewCreated { .. }))
+            .count();
+        for (generation, page_url) in [
+            (generation + 1, "https://one.example"),
+            (generation, "https://old.example"),
+        ] {
+            let patch = runtime
+                .handle_content_event(ContentEvent::FaviconLoaded {
+                    tab_id,
+                    generation,
+                    page_url: page_url.into(),
+                    icon_url: "https://one.example/icon.png".into(),
+                    png: png.clone(),
+                })
+                .unwrap();
             assert!(patch.ops.is_empty());
         }
         assert_eq!(runtime.revision(), revision);
-        runtime.handle_content_event(ContentEvent::FaviconLoaded { tab_id, generation, page_url: "https://one.example".into(), icon_url: "https://one.example/icon.png".into(), png }).unwrap();
+        runtime
+            .handle_content_event(ContentEvent::FaviconLoaded {
+                tab_id,
+                generation,
+                page_url: "https://one.example".into(),
+                icon_url: "https://one.example/icon.png".into(),
+                png,
+            })
+            .unwrap();
         assert!(runtime.engine.state().tabs[&tab_id].favicon_id.is_some());
-        assert_eq!(runtime.host().events().iter().filter(|event| matches!(event, HostEvent::ContentViewCreated { .. })).count(), creates);
+        assert_eq!(
+            runtime
+                .host()
+                .events()
+                .iter()
+                .filter(|event| matches!(event, HostEvent::ContentViewCreated { .. }))
+                .count(),
+            creates
+        );
         let snapshot = runtime.ui_shell_state_json();
         assert!(snapshot.contains("favicon_id"));
         assert!(!snapshot.contains("png"));
@@ -2232,6 +2175,35 @@ mod tests {
             })
             .collect();
         assert_eq!(created_profiles.len(), 2);
+    }
+
+    #[test]
+    fn restore_is_sent_once_and_resync_expires_the_old_frame() {
+        let mut app = AppRuntime::bootstrap(MockCefHost::default(), "test").unwrap();
+        let workspace = app.default_workspace_id();
+        app.handle_ui_command(UiCommand::NewTab {
+            workspace_id: workspace.0,
+            url: Some("https://test.example".into()),
+            make_active: true,
+        })
+        .unwrap();
+        let id = app.active_tab_id(workspace).unwrap();
+        let first = app.pending_restores[&id].generation;
+        let start = app.host.events().len();
+        app.sync_runtime_views().unwrap();
+        assert!(!app.host.events()[start..]
+            .iter()
+            .any(|event| matches!(event, HostEvent::UiMessageSent { .. })));
+        app.handle_ui_command(UiCommand::RequestResync {
+            last_revision: None,
+        })
+        .unwrap();
+        let second = app.pending_restores[&id].generation;
+        assert_ne!(first, second);
+        app.commit_restored_frame(id, first).unwrap();
+        assert!(app.tab_bindings.is_empty());
+        app.commit_restored_frame(id, second).unwrap();
+        assert_eq!(app.tab_bindings[&id].content.generation, second);
     }
 
     #[test]

@@ -8,8 +8,11 @@
     <style>
       :root { color-scheme: dark; font-family: system-ui, sans-serif; }
       body { display: grid; min-height: 100vh; margin: 0; place-items: center; background: #17181c; color: #f4f4f5; }
-      main { max-width: 42rem; padding: 3rem; text-align: center; }
+      main { max-width: min(90vw, 42rem); padding: 1rem; text-align: center; }
       code { color: #81e6d9; }
+      h1 { font-size: clamp(12px, 3.2vw, 28px); }
+      input { padding: 9px; width: min(250px, 75vw); }
+      a { color: #c4b5fd; }
     </style>
   </head>
   <body>
@@ -17,9 +20,16 @@
       <h1>SWITCHBOARD_LOCAL_SMOKE_OK</h1>
       <p>This page is served locally to verify content browser creation and rendering without DNS or TLS.</p>
       <p id="storage"></p>
+      <input aria-label="Keyboard test" placeholder="Type here to test shortcuts">
+      <p><a href="?page=notes">Notes</a> · <a href="?page=research" target="_blank">Research</a> · <a href="app://ui/">Blocked UI link</a></p>
     </main>
     <script>
       const key = "switchboard-smoke-visits";
+      const page = new URL(location.href).searchParams.get('page');
+      if (page === 'notes' || page === 'research') {
+        document.title = page === 'notes' ? 'Notes' : 'Research';
+        document.querySelector('h1').textContent = document.title;
+      }
       const visits = Number(localStorage.getItem(key) || "0") + 1;
       localStorage.setItem(key, String(visits));
       document.cookie = `switchboard_smoke=${visits}; SameSite=Lax`;

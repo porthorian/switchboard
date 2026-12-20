@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -76,6 +77,10 @@ pub struct Workspace {
     pub id: WorkspaceId,
     pub profile_id: ProfileId,
     pub name: String,
+    #[serde(default)]
+    pub icon: String,
+    #[serde(default)]
+    pub color: u8,
     /// Depth-first order of open tabs. Tree ownership lives on `Tab::parent_tab_id`.
     pub tab_order: Vec<TabId>,
     /// Compatibility alias for the primary pane while the native host migrates.
@@ -88,6 +93,10 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn set_primary(&mut self, tab_id: Option<TabId>) {
+        if tab_id == self.secondary_tab_id {
+            self.secondary_tab_id = None;
+            self.split_enabled = false;
+        }
         self.primary_tab_id = tab_id;
         self.active_tab_id = tab_id;
     }
@@ -115,6 +124,8 @@ pub struct Tab {
     pub pinned: bool,
     pub locked: bool,
     pub muted: bool,
+    #[serde(default)]
+    pub tag: String,
     #[serde(default)]
     pub favicon_id: Option<u64>,
     pub status: TabStatus,
@@ -147,6 +158,57 @@ pub struct HistoryEntry {
     pub last_visit_ms: i64,
 }
 
+/// Candidates share the visit log. Only the last block can change during a visit.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VisitHistory {
+    blocks: Arc<Vec<Arc<Vec<HistoryEntry>>>>,
+}
+
+impl VisitHistory {
+    const BLOCK_SIZE: usize = 64;
+
+    pub fn len(&self) -> usize {
+        self.blocks.last().map_or(0, |last| {
+            (self.blocks.len() - 1) * Self::BLOCK_SIZE + last.len()
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    pub fn push(&mut self, entry: HistoryEntry) {
+        let blocks = Arc::make_mut(&mut self.blocks);
+        if blocks
+            .last()
+            .is_none_or(|block| block.len() == Self::BLOCK_SIZE)
+        {
+            blocks.push(Arc::new(Vec::with_capacity(Self::BLOCK_SIZE)));
+        }
+        Arc::make_mut(blocks.last_mut().expect("nonempty visit log")).push(entry);
+    }
+
+    pub(crate) fn last_mut(&mut self) -> Option<&mut HistoryEntry> {
+        Arc::make_mut(Arc::make_mut(&mut self.blocks).last_mut()?).last_mut()
+    }
+
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &HistoryEntry> {
+        self.blocks.iter().flat_map(|block| block.iter())
+    }
+
+    pub fn shares_storage(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.blocks, &other.blocks)
+    }
+}
+
+impl std::ops::Index<usize> for VisitHistory {
+    type Output = HistoryEntry;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.blocks[index / Self::BLOCK_SIZE][index % Self::BLOCK_SIZE]
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SettingValue {
@@ -167,10 +229,10 @@ pub struct BrowserState {
     pub tabs: BTreeMap<TabId, Tab>,
     pub settings: BTreeMap<String, SettingValue>,
     /// History is queried through Rust and intentionally omitted from UI snapshots.
-    #[serde(default, skip_serializing)]
-    pub history: BTreeMap<ProfileId, Vec<HistoryEntry>>,
     #[serde(skip)]
-    pub favicons: BTreeMap<u64, crate::favicon::Favicon>,
+    pub history: BTreeMap<ProfileId, VisitHistory>,
+    #[serde(skip)]
+    pub favicons: Arc<BTreeMap<u64, crate::favicon::Favicon>>,
     #[serde(skip)]
     next_favicon_id: u64,
     /// Runtime-only warm-pool LRU per profile (oldest -> newest).
@@ -190,7 +252,7 @@ impl Default for BrowserState {
             tabs: BTreeMap::new(),
             settings: BTreeMap::new(),
             history: BTreeMap::new(),
-            favicons: BTreeMap::new(),
+            favicons: Arc::default(),
             next_favicon_id: 1,
             warm_lru: BTreeMap::new(),
             active_profile_id: None,
@@ -234,6 +296,8 @@ impl BrowserState {
                 id: workspace_id,
                 profile_id,
                 name: name.into(),
+                icon: String::new(),
+                color: 0,
                 tab_order: Vec::new(),
                 active_tab_id: None,
                 primary_tab_id: None,
@@ -308,14 +372,31 @@ impl BrowserState {
         });
     }
 
+    /// Profile IDs also identify Chromium's on-disk cookie and storage directories.
+    /// Deleting a profile must never make its directory eligible for a new profile.
+    pub fn next_profile_id(&self) -> u64 {
+        self.next_profile_id
+    }
+
+    pub fn reserve_profile_ids_before(&mut self, next: u64) {
+        self.next_profile_id = self.next_profile_id.max(next);
+    }
+
     pub fn recompute_next_ids(&mut self) {
-        self.next_favicon_id = self.favicons.keys().next_back().copied().unwrap_or(0).saturating_add(1);
-        self.next_profile_id = self
+        self.next_favicon_id = self
+            .favicons
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let next_profile_id = self
             .profiles
             .keys()
             .next_back()
             .map(|id| id.0.saturating_add(1))
             .unwrap_or(1);
+        self.reserve_profile_ids_before(next_profile_id);
         self.next_workspace_id = self
             .workspaces
             .keys()
