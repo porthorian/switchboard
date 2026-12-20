@@ -1079,6 +1079,13 @@ struct CefRef<T>(*mut T);
 
 #[cfg(target_os = "macos")]
 impl<T> CefRef<T> {
+    /// The generated CEF C++ adapters give each ref-counted callback argument
+    /// (except the receiver) one reference. Own it even on rejected or stale
+    /// callbacks. Browser routing retains its own reference when necessary.
+    unsafe fn from_callback(pointer: *mut T) -> Option<Self> {
+        (!pointer.is_null()).then(|| Self(pointer))
+    }
+
     /// Give CEF a separate reference, keeping the client's original ownership.
     unsafe fn transfer(&self) -> *mut T {
         let base = self.0.cast::<cef_base_ref_counted_t>();
@@ -1683,13 +1690,12 @@ extern "C" {
     fn objc_getClass(name: *const c_char) -> ObjcId;
     fn sel_registerName(name: *const c_char) -> ObjcSel;
     fn objc_msgSend();
-    fn class_addMethod(cls: ObjcId, name: ObjcSel, imp: *const c_void, types: *const c_char) -> i8;
 }
 
 #[cfg(target_os = "macos")]
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
-    fn NSApplicationLoad() -> i8;
+    fn switchboard_shared_application() -> ObjcId;
 }
 
 #[cfg(target_os = "macos")]
@@ -1707,8 +1713,6 @@ unsafe extern "C" {
     );
 }
 
-#[cfg(target_os = "macos")]
-static NSAPP_HANDLING_SEND_EVENT: AtomicBool = AtomicBool::new(false);
 #[cfg(target_os = "macos")]
 static CEF_QUIT_MESSAGE_LOOP_FN: AtomicUsize = AtomicUsize::new(0);
 #[cfg(target_os = "macos")]
@@ -2008,12 +2012,15 @@ owned_cef_callbacks!(
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn before_browse(
     this: *mut cef_request_handler_t,
-    _browser: *mut cef_browser_t,
+    browser: *mut cef_browser_t,
     frame: *mut cef_frame_t,
     request: *mut cef_request_t,
     _gesture: c_int,
     _redirect: c_int,
 ) -> c_int {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
+    let _request_ref = CefRef::from_callback(request);
     if this.is_null() || frame.is_null() {
         return 1;
     }
@@ -2083,21 +2090,6 @@ owned_cef_callbacks!(
 );
 
 #[cfg(target_os = "macos")]
-struct DownloadedImage(*mut switchboard_cef_sys::favicon::cef_image_t);
-#[cfg(target_os = "macos")]
-impl Drop for DownloadedImage {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.0.is_null() {
-                if let Some(release) = (*self.0).base.release {
-                    release(&mut (*self.0).base);
-                }
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "macos")]
 unsafe extern "C" fn deliver_favicon(context: *mut c_void) {
     let (tab_id, generation, token, event) =
         *Box::from_raw(context as *mut (TabId, u64, u64, ContentEvent));
@@ -2141,7 +2133,7 @@ unsafe extern "C" fn favicon_download_finished(
     image: *mut switchboard_cef_sys::favicon::cef_image_t,
 ) {
     // The generated CEF wrapper transfers an image reference to this callback.
-    let _image_reference = DownloadedImage(image);
+    let _image_reference = CefRef::from_callback(image);
     let this = &*(callback as *mut FaviconDownload);
     if this.completed.swap(true, Ordering::AcqRel) {
         return;
@@ -2194,6 +2186,7 @@ unsafe extern "C" fn switchboard_content_on_favicon(
     browser: *mut cef_browser_t,
     urls: switchboard_cef_sys::raw::cef_string_list_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
     if handler.is_null() || urls.is_null() {
         return;
     }
@@ -2780,49 +2773,6 @@ unsafe extern "C" fn switchboard_app_on_register_custom_schemes(
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_is_handling_send_event(_self: ObjcId, _cmd: ObjcSel) -> i8 {
-    if NSAPP_HANDLING_SEND_EVENT.load(Ordering::Relaxed) {
-        YES
-    } else {
-        NO
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_set_handling_send_event(
-    _self: ObjcId,
-    _cmd: ObjcSel,
-    value: i8,
-) {
-    NSAPP_HANDLING_SEND_EVENT.store(value != NO, Ordering::Relaxed);
-}
-
-#[cfg(target_os = "macos")]
-fn install_nsapplication_event_shim() -> Result<(), HostError> {
-    unsafe {
-        let app_class = objc_class("NSApplication")?;
-        let is_handling_selector = selector("isHandlingSendEvent")?;
-        let set_handling_selector = selector("setHandlingSendEvent:")?;
-        let is_encoding = CString::new("c@:").expect("static signature should be valid");
-        let set_encoding = CString::new("v@:c").expect("static signature should be valid");
-
-        let _ = class_addMethod(
-            app_class,
-            is_handling_selector,
-            switchboard_nsapp_is_handling_send_event as *const c_void,
-            is_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            set_handling_selector,
-            switchboard_nsapp_set_handling_send_event as *const c_void,
-            set_encoding.as_ptr(),
-        );
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
 fn install_cef_quit_message_loop_hook(quit: unsafe extern "C" fn()) {
     CEF_QUIT_MESSAGE_LOOP_FN.store(quit as usize, Ordering::Release);
 }
@@ -2854,7 +2804,8 @@ unsafe fn request_cef_browser_close(browser: *mut cef_browser_t) {
 }
 
 #[cfg(target_os = "macos")]
-fn request_all_cef_browsers_close() {
+#[no_mangle]
+extern "C" fn switchboard_request_quit() {
     if CEF_CLOSE_ALL_REQUESTED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -2880,22 +2831,6 @@ fn request_all_cef_browsers_close() {
             request_cef_browser_close(browser);
         }
     }
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_window_should_close(
-    self_: ObjcId,
-    _cmd: ObjcSel,
-    _window: ObjcId,
-) -> i8 {
-    let _ = self_;
-    request_all_cef_browsers_close();
-    NO
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_quit(_app: ObjcId, _cmd: ObjcSel, _sender: ObjcId) {
-    request_all_cef_browsers_close();
 }
 
 #[cfg(target_os = "macos")]
@@ -2927,13 +2862,7 @@ unsafe fn install_application_menu(app: ObjcId) -> Result<(), HostError> {
         let item = add(bar, name, NIL, "")?;
         msg_send_void_id(item, selector("setSubmenu:")?, submenu);
     }
-    let quit = selector("switchboardQuit:")?;
-    class_addMethod(
-        objc_class("NSApplication")?,
-        quit,
-        switchboard_quit as *const c_void,
-        c"v@:@".as_ptr(),
-    );
+    let quit = selector("terminate:")?;
     msg_send_void_id(
         add(menu, "Quit Switchboard", quit, "q")?,
         selector("setTarget:")?,
@@ -2957,165 +2886,22 @@ unsafe fn install_application_menu(app: ObjcId) -> Result<(), HostError> {
 }
 
 #[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_application_will_terminate(
-    _self: ObjcId,
-    _cmd: ObjcSel,
-    _notification: ObjcId,
-) {
-    request_all_cef_browsers_close();
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_application_did_become_active(
-    _self: ObjcId,
-    _cmd: ObjcSel,
-    _notification: ObjcId,
-) {
+#[no_mangle]
+extern "C" fn switchboard_did_become_active() {
     emit_ui_command(UiCommand::WakeSnoozed {});
 }
 
 #[cfg(target_os = "macos")]
-unsafe fn emit_window_size_from_notification(notification: ObjcId, skip_live_resize: bool) {
-    if notification == NIL {
-        return;
+#[no_mangle]
+extern "C" fn switchboard_window_resized(width: f64, height: f64, live: bool) {
+    if live {
+        emit_window_event(WindowEvent::LiveResize);
+    } else {
+        emit_window_event(WindowEvent::Resized {
+            width: width.round().max(1.0) as u32,
+            height: height.round().max(1.0) as u32,
+        });
     }
-
-    let object_sel = sel_registerName(c"object".as_ptr());
-    if object_sel == NIL {
-        return;
-    }
-    let window = msg_send_id(notification, object_sel);
-    if window == NIL {
-        return;
-    }
-
-    if skip_live_resize {
-        let in_live_resize_sel = sel_registerName(c"inLiveResize".as_ptr());
-        if in_live_resize_sel != NIL && msg_send_bool(window, in_live_resize_sel) != NO {
-            emit_window_event(WindowEvent::LiveResize);
-            return;
-        }
-    }
-
-    let frame_sel = sel_registerName(c"frame".as_ptr());
-    if frame_sel == NIL {
-        return;
-    }
-    let frame = msg_send_rect(window, frame_sel);
-    let width = frame.size.width.round().max(1.0) as u32;
-    let height = frame.size.height.round().max(1.0) as u32;
-    emit_window_event(WindowEvent::Resized { width, height });
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_window_did_resize(
-    _self: ObjcId,
-    _cmd: ObjcSel,
-    notification: ObjcId,
-) {
-    emit_window_size_from_notification(notification, true);
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_window_did_end_live_resize(
-    _self: ObjcId,
-    _cmd: ObjcSel,
-    notification: ObjcId,
-) {
-    emit_window_size_from_notification(notification, false);
-}
-
-#[cfg(target_os = "macos")]
-unsafe extern "C" fn switchboard_nsapp_should_handle_reopen(
-    self_: ObjcId,
-    _cmd: ObjcSel,
-    _application: ObjcId,
-    has_visible_windows: i8,
-) -> i8 {
-    if has_visible_windows == NO {
-        let windows_sel = sel_registerName(c"windows".as_ptr());
-        let count_sel = sel_registerName(c"count".as_ptr());
-        let object_at_index_sel = sel_registerName(c"objectAtIndex:".as_ptr());
-        let make_key_and_order_front_sel = sel_registerName(c"makeKeyAndOrderFront:".as_ptr());
-        if windows_sel != NIL
-            && count_sel != NIL
-            && object_at_index_sel != NIL
-            && make_key_and_order_front_sel != NIL
-        {
-            let windows = msg_send_id(self_, windows_sel);
-            if windows != NIL && msg_send_usize(windows, count_sel) > 0 {
-                let window = msg_send_id_usize(windows, object_at_index_sel, 0);
-                if window != NIL {
-                    msg_send_void_id(window, make_key_and_order_front_sel, NIL);
-                }
-            }
-        }
-    }
-    let activate_sel = sel_registerName(c"activateIgnoringOtherApps:".as_ptr());
-    if activate_sel != NIL {
-        msg_send_void_bool(self_, activate_sel, YES);
-    }
-    YES
-}
-
-#[cfg(target_os = "macos")]
-fn install_nsapplication_suspend_shim() -> Result<(), HostError> {
-    unsafe {
-        let app_class = objc_class("NSApplication")?;
-        let window_should_close_selector = selector("windowShouldClose:")?;
-        let window_did_resize_selector = selector("windowDidResize:")?;
-        let window_did_end_live_resize_selector = selector("windowDidEndLiveResize:")?;
-        let should_handle_reopen_selector =
-            selector("applicationShouldHandleReopen:hasVisibleWindows:")?;
-        let will_terminate_selector = selector("applicationWillTerminate:")?;
-        let did_become_active_selector = selector("applicationDidBecomeActive:")?;
-        let window_close_encoding = CString::new("c@:@").expect("static signature should be valid");
-        let window_resize_encoding =
-            CString::new("v@:@").expect("static signature should be valid");
-        let reopen_encoding = CString::new("c@:@c").expect("static signature should be valid");
-        let will_terminate_encoding =
-            CString::new("v@:@").expect("static signature should be valid");
-        let did_become_active_encoding =
-            CString::new("v@:@").expect("static signature should be valid");
-
-        let _ = class_addMethod(
-            app_class,
-            window_should_close_selector,
-            switchboard_nsapp_window_should_close as *const c_void,
-            window_close_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            window_did_resize_selector,
-            switchboard_nsapp_window_did_resize as *const c_void,
-            window_resize_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            window_did_end_live_resize_selector,
-            switchboard_nsapp_window_did_end_live_resize as *const c_void,
-            window_resize_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            should_handle_reopen_selector,
-            switchboard_nsapp_should_handle_reopen as *const c_void,
-            reopen_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            will_terminate_selector,
-            switchboard_nsapp_application_will_terminate as *const c_void,
-            will_terminate_encoding.as_ptr(),
-        );
-        let _ = class_addMethod(
-            app_class,
-            did_become_active_selector,
-            switchboard_nsapp_application_did_become_active as *const c_void,
-            did_become_active_encoding.as_ptr(),
-        );
-    }
-    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -3171,6 +2957,8 @@ unsafe extern "C" fn switchboard_ui_on_address_change(
     frame: *mut cef_frame_t,
     url: *const cef_string_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
     if browser.is_null() || frame.is_null() {
         return;
     }
@@ -3265,8 +3053,8 @@ unsafe extern "C" fn switchboard_content_client_get_life_span_handler(
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn switchboard_content_before_popup(
     self_: *mut cef_life_span_handler_t,
-    _browser: *mut cef_browser_t,
-    _frame: *mut cef_frame_t,
+    browser: *mut cef_browser_t,
+    frame: *mut cef_frame_t,
     _popup_id: c_int,
     target_url: *const cef_string_t,
     _target_frame_name: *const cef_string_t,
@@ -3274,11 +3062,19 @@ unsafe extern "C" fn switchboard_content_before_popup(
     user_gesture: c_int,
     _popup_features: *const cef_popup_features_t,
     _window_info: *mut cef_window_info_t,
-    _client: *mut *mut cef_client_t,
+    client: *mut *mut cef_client_t,
     _settings: *mut cef_browser_settings_t,
-    _extra_info: *mut *mut cef_dictionary_value_t,
+    extra_info: *mut *mut cef_dictionary_value_t,
     no_javascript_access: *mut c_int,
 ) -> c_int {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
+    // The popup is always suppressed. Consume the incoming by-reference
+    // client and dictionary without returning replacement interfaces.
+    let _client_ref = client.as_ref().and_then(|ptr| CefRef::from_callback(*ptr));
+    let _extra_ref = extra_info
+        .as_ref()
+        .and_then(|ptr| CefRef::from_callback(*ptr));
     if !no_javascript_access.is_null() {
         *no_javascript_access = 1;
     }
@@ -3319,6 +3115,7 @@ unsafe extern "C" fn switchboard_browser_after_created(
     self_: *mut cef_life_span_handler_t,
     browser: *mut cef_browser_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
     if self_.is_null() || browser.is_null() {
         return;
     }
@@ -3374,6 +3171,7 @@ unsafe extern "C" fn switchboard_browser_do_close(
     _self: *mut cef_life_span_handler_t,
     browser: *mut cef_browser_t,
 ) -> c_int {
+    let _browser_ref = CefRef::from_callback(browser);
     // All Alloy views share one NSWindow. Returning false here would ask
     // AppKit to close the entire window for each individual page and loop
     // through windowShouldClose:. Tear down just this child view instead.
@@ -3393,6 +3191,7 @@ unsafe extern "C" fn switchboard_browser_before_close(
     self_: *mut cef_life_span_handler_t,
     browser: *mut cef_browser_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
     if self_.is_null() {
         return;
     }
@@ -3528,10 +3327,12 @@ fn allocate_ui_cef_client() -> *mut cef_client_t {
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn switchboard_resource_handler_open(
     _self_: *mut cef_resource_handler_t,
-    _request: *mut cef_request_t,
+    request: *mut cef_request_t,
     handle_request: *mut c_int,
-    _callback: *mut cef_callback_t,
+    callback: *mut cef_callback_t,
 ) -> c_int {
+    let _request_ref = CefRef::from_callback(request);
+    let _callback_ref = CefRef::from_callback(callback);
     if !handle_request.is_null() {
         *handle_request = 1;
     }
@@ -3541,9 +3342,11 @@ unsafe extern "C" fn switchboard_resource_handler_open(
 #[cfg(target_os = "macos")]
 unsafe extern "C" fn switchboard_resource_handler_process_request(
     _self_: *mut cef_resource_handler_t,
-    _request: *mut cef_request_t,
+    request: *mut cef_request_t,
     callback: *mut cef_callback_t,
 ) -> c_int {
+    let _request_ref = CefRef::from_callback(request);
+    let _callback_ref = CefRef::from_callback(callback);
     if !callback.is_null() {
         if let Some(cont) = (*callback).cont {
             cont(callback);
@@ -3559,6 +3362,7 @@ unsafe extern "C" fn switchboard_resource_handler_get_response_headers(
     response_length: *mut i64,
     _redirect_url: *mut cef_string_t,
 ) {
+    let _response_ref = CefRef::from_callback(response);
     if self_.is_null() {
         return;
     }
@@ -3628,8 +3432,9 @@ unsafe extern "C" fn switchboard_resource_handler_skip(
     self_: *mut cef_resource_handler_t,
     bytes_to_skip: i64,
     bytes_skipped: *mut i64,
-    _callback: *mut switchboard_cef_sys::raw::cef_resource_skip_callback_t,
+    callback: *mut switchboard_cef_sys::raw::cef_resource_skip_callback_t,
 ) -> c_int {
+    let _callback_ref = CefRef::from_callback(callback);
     if self_.is_null() {
         return 0;
     }
@@ -3656,8 +3461,9 @@ unsafe extern "C" fn switchboard_resource_handler_read(
     data_out: *mut c_void,
     bytes_to_read: c_int,
     bytes_read: *mut c_int,
-    _callback: *mut switchboard_cef_sys::raw::cef_resource_read_callback_t,
+    callback: *mut switchboard_cef_sys::raw::cef_resource_read_callback_t,
 ) -> c_int {
+    let _callback_ref = CefRef::from_callback(callback);
     if self_.is_null() || data_out.is_null() || bytes_to_read <= 0 {
         if !bytes_read.is_null() {
             *bytes_read = 0;
@@ -3693,8 +3499,9 @@ unsafe extern "C" fn switchboard_resource_handler_read_response(
     data_out: *mut c_void,
     bytes_to_read: c_int,
     bytes_read: *mut c_int,
-    _callback: *mut cef_callback_t,
+    callback: *mut cef_callback_t,
 ) -> c_int {
+    let _callback_ref = CefRef::from_callback(callback);
     switchboard_resource_handler_read(
         self_,
         data_out,
@@ -3715,6 +3522,9 @@ unsafe extern "C" fn switchboard_scheme_factory_create(
     _scheme_name: *const cef_string_t,
     request: *mut cef_request_t,
 ) -> *mut cef_resource_handler_t {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
+    let _request_ref = CefRef::from_callback(request);
     if browser.is_null() {
         return std::ptr::null_mut();
     }
@@ -3795,6 +3605,8 @@ unsafe extern "C" fn switchboard_content_on_address_change(
     frame: *mut cef_frame_t,
     url: *const cef_string_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
     if self_.is_null() {
         return;
     }
@@ -3828,6 +3640,7 @@ unsafe extern "C" fn switchboard_content_on_title_change(
     browser: *mut cef_browser_t,
     title: *const cef_string_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
     if self_.is_null() {
         return;
     }
@@ -3862,6 +3675,7 @@ unsafe extern "C" fn switchboard_content_on_loading_state_change(
     can_go_back: c_int,
     can_go_forward: c_int,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
     if self_.is_null() {
         return;
     }
@@ -3891,6 +3705,8 @@ unsafe extern "C" fn switchboard_content_on_load_start(
     frame: *mut cef_frame_t,
     _transition_type: cef_transition_type_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
     if self_.is_null() || !cef_frame_is_main(frame) {
         return;
     }
@@ -3909,6 +3725,8 @@ unsafe extern "C" fn switchboard_content_on_load_end(
     frame: *mut cef_frame_t,
     _http_status_code: c_int,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
     if self_.is_null() || !cef_frame_is_main(frame) {
         return;
     }
@@ -3933,6 +3751,8 @@ unsafe extern "C" fn switchboard_content_on_load_error(
     _error_text: *const cef_string_t,
     _failed_url: *const cef_string_t,
 ) {
+    let _browser_ref = CefRef::from_callback(browser);
+    let _frame_ref = CefRef::from_callback(frame);
     if self_.is_null() || !cef_frame_is_main(frame) {
         return;
     }
@@ -3967,6 +3787,7 @@ unsafe extern "C" fn content_set_focus(
     browser: *mut cef_browser_t,
     source: c_int,
 ) -> c_int {
+    let _browser_ref = CefRef::from_callback(browser);
     // A delayed LoadURL must not steal the next keystroke from a new page,
     // the address field or an open command palette. Accept explicit focus only.
     if this.is_null() || source != FOCUS_SOURCE_SYSTEM {
@@ -3998,6 +3819,7 @@ unsafe extern "C" fn switchboard_content_on_pre_key_event(
     _os_event: CefEventHandleSwitchboard,
     _is_keyboard_shortcut: *mut c_int,
 ) -> c_int {
+    let _browser_ref = CefRef::from_callback(browser);
     if self_.is_null() || browser.is_null() || event.is_null() {
         return 0;
     }
@@ -4207,7 +4029,7 @@ fn allocate_content_cef_client(
 
 #[cfg(target_os = "macos")]
 impl CefRuntime {
-    fn from_environment() -> Result<Option<Self>, HostError> {
+    fn from_environment() -> Result<Option<(Self, ObjcId)>, HostError> {
         let Some(config) = CefConfig::from_env()? else {
             return Ok(None);
         };
@@ -4425,6 +4247,19 @@ impl CefRuntime {
                 )?;
             }
 
+            if is_subprocess {
+                return Err(HostError::Native(
+                    "CEF subprocess reached UI host initialization unexpectedly".to_owned(),
+                ));
+            }
+            // CEF chooses the macOS message pump during initialization. Its
+            // application subclass must already be the AppKit singleton.
+            let application = switchboard_shared_application();
+            if application == NIL {
+                return Err(HostError::Native(
+                    "AppKit initialized before SwitchboardApplication".to_owned(),
+                ));
+            }
             let initialized =
                 (library.api.cef_initialize)(&main_args, &settings, app, std::ptr::null_mut());
             drop(settings_strings);
@@ -4468,15 +4303,18 @@ impl CefRuntime {
             }
             let ui_client = allocate_ui_cef_client();
 
-            Ok(Some(Self {
-                library,
-                config,
-                _app: app,
-                _ui_scheme_factory: ui_scheme_factory,
-                ui_client: CefRef(ui_client),
-                ui_request_context,
-                profile_request_contexts: RefCell::new(HashMap::new()),
-            }))
+            Ok(Some((
+                Self {
+                    library,
+                    config,
+                    _app: app,
+                    _ui_scheme_factory: ui_scheme_factory,
+                    ui_client: CefRef(ui_client),
+                    ui_request_context,
+                    profile_request_contexts: RefCell::new(HashMap::new()),
+                },
+                application,
+            )))
         }
     }
 
@@ -4854,35 +4692,14 @@ pub struct NativeMacHost {
 #[cfg(target_os = "macos")]
 impl NativeMacHost {
     pub fn new() -> Result<Self, HostError> {
-        let is_cef_subprocess = std::env::args().any(|arg| arg.starts_with("--type="));
-        // Initialize CEF first so subprocesses can return from cef_execute_process
-        // and exit before any Cocoa app activation/Dock integration happens.
-        let cef = CefRuntime::from_environment()?.ok_or_else(|| {
+        let (cef, app) = CefRuntime::from_environment()?.ok_or_else(|| {
             HostError::Native(
                 "Switchboard must be launched from its generated macOS .app bundle; bare cargo run is unsupported"
                     .to_owned(),
             )
         })?;
-        if is_cef_subprocess {
-            return Err(HostError::Native(
-                "CEF subprocess reached UI host initialization unexpectedly".to_owned(),
-            ));
-        }
 
         unsafe {
-            if NSApplicationLoad() == NO {
-                return Err(HostError::Native("failed to load NSApplication".to_owned()));
-            }
-            install_nsapplication_event_shim()?;
-            install_nsapplication_suspend_shim()?;
-
-            let app_class = objc_class("NSApplication")?;
-            let app = msg_send_id(app_class, selector("sharedApplication")?);
-            if app == NIL {
-                return Err(HostError::Native(
-                    "NSApplication sharedApplication returned nil".to_owned(),
-                ));
-            }
             msg_send_void_id(app, selector("setDelegate:")?, app);
 
             msg_send_void_i64(
@@ -5724,13 +5541,6 @@ unsafe fn load_url_in_web_view(web_view: ObjcId, url: &str) -> Result<(), HostEr
 #[cfg(target_os = "macos")]
 unsafe fn msg_send_id(receiver: ObjcId, selector: ObjcSel) -> ObjcId {
     let send: unsafe extern "C" fn(ObjcId, ObjcSel) -> ObjcId =
-        std::mem::transmute(objc_msgSend as *const ());
-    send(receiver, selector)
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn msg_send_bool(receiver: ObjcId, selector: ObjcSel) -> i8 {
-    let send: unsafe extern "C" fn(ObjcId, ObjcSel) -> i8 =
         std::mem::transmute(objc_msgSend as *const ());
     send(receiver, selector)
 }

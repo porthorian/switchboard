@@ -78,6 +78,7 @@ helper_names=(
   "Switchboard Helper (Renderer)"
   "Switchboard Helper (GPU)"
   "Switchboard Helper (Plugin)"
+  "Switchboard Helper (Alerts)"
 )
 
 for helper_name in $helper_names; do
@@ -89,13 +90,21 @@ for helper_name in $helper_names; do
   /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $helper_name" "$helper_contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $helper_name" "$helper_contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleName $helper_name" "$helper_contents/Info.plist"
-  helper_id=$(print -r -- "$helper_name" | tr '[:upper:] ()' '[:lower:].--')
+  if [[ "$helper_name" == "Switchboard Helper (Alerts)" ]]; then
+    helper_id="helper.alerts"
+  else
+    helper_id=$(print -r -- "$helper_name" | tr '[:upper:] ()' '[:lower:].--')
+  fi
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id.$helper_id" "$helper_contents/Info.plist"
 done
 
 codesign --force --sign - "$frameworks/Chromium Embedded Framework.framework"
 for helper_name in $helper_names; do
-  codesign --force --sign - --entitlements "$repo_root/packaging/macos/helper.entitlements" "$frameworks/$helper_name.app"
+  if [[ "$helper_name" == "Switchboard Helper (Alerts)" ]]; then
+    codesign --force --sign - "$frameworks/$helper_name.app"
+  else
+    codesign --force --sign - --entitlements "$repo_root/packaging/macos/helper.entitlements" "$frameworks/$helper_name.app"
+  fi
 done
 codesign --force --sign - --entitlements "$repo_root/packaging/macos/app.entitlements" "$app"
 codesign --verify --deep --strict "$app"

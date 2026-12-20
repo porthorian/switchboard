@@ -2,6 +2,75 @@ use super::*;
 
 #[cfg(target_os = "macos")]
 #[test]
+fn callback_wrapper_lives_only_as_long_as_its_tab_binding() {
+    unsafe extern "C" fn identifier(_: *mut cef_browser_t) -> c_int {
+        17
+    }
+    // Model CEF passing fresh C wrappers for the same browser identifier.
+    let tab = TabId(73);
+    let display = CefRef(allocate_content_display_handler(ProfileId(1), tab, 4));
+    let mut wrappers: [cef_browser_t; 2] = unsafe { zeroed() };
+    for wrapper in &mut wrappers {
+        wrapper.base = ref_counted_base::<cef_browser_t>();
+        wrapper.get_identifier = Some(identifier);
+    }
+    let [first, second] = wrappers
+        .each_mut()
+        .map(|value| CefRef(value as *mut cef_browser_t));
+    CREATING_TABS.with(|tabs| tabs.borrow_mut().insert(tab, 4));
+    unsafe {
+        let unique =
+            |browser: &CefRef<cef_browser_t>| cef_ref_counted_has_one_ref(browser.0.cast()) == 1;
+        let notify = |browser: &CefRef<cef_browser_t>| {
+            switchboard_content_on_title_change(display.0, browser.transfer(), std::ptr::null());
+        };
+        notify(&first);
+        CREATING_TABS.with(|tabs| tabs.borrow_mut().remove(&tab));
+        assert!(!unique(&first));
+        for _ in 0..100 {
+            notify(&second);
+        }
+        assert!(unique(&first));
+        assert!(!unique(&second));
+        assert_eq!(browser_for_tab(tab), second.0);
+        forget_browser_for_tab(tab, 4);
+        notify(&first);
+        assert!(browser_for_tab(tab).is_null());
+        assert!(unique(&first) && unique(&second));
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rejected_callback_releases_every_transferred_argument() {
+    let mut browser: cef_browser_t = unsafe { zeroed() };
+    let mut frame: cef_frame_t = unsafe { zeroed() };
+    browser.base = ref_counted_base::<cef_browser_t>();
+    frame.base = ref_counted_base::<cef_frame_t>();
+    // A rejected request only needs the reference-counted prefix.
+    let mut request = ref_counted_base::<cef_request_t>();
+    unsafe {
+        retain_cef_browser(&mut browser);
+        cef_ref_counted_add_ref(&mut frame.base);
+        cef_ref_counted_add_ref(&mut request);
+        let denied = before_browse(
+            std::ptr::null_mut(),
+            &mut browser,
+            &mut frame,
+            (&raw mut request).cast(),
+            0,
+            0,
+        );
+        assert_eq!(denied, 1);
+        for base in [&mut browser.base, &mut frame.base, &mut request] {
+            assert_eq!(cef_ref_counted_has_one_ref(base), 1);
+            assert_eq!(cef_ref_counted_release(base), 1);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn retained_callback_outlives_closed_browser_and_releases_independently() {
     let client = CefRef(allocate_content_cef_client(ProfileId(1), TabId(3), 7));
     unsafe {

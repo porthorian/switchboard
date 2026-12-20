@@ -19,13 +19,13 @@ The alpha excludes public distribution, signing/notarization, cloud sync, collab
 
 ## macOS and CEF packaging
 
-The supported browser launch is a generated `.app`, not `cargo run`. `scripts/build_macos_dev_app.sh` creates:
+Launch the browser from the generated macOS application bundle. Run `scripts/build_macos_dev_app.sh` to assemble and sign it. The bundle includes the following components.
 
-- `Switchboard Dev.app` and its `Info.plist`;
-- the pinned CEF framework and resources;
-- dedicated main, Renderer, GPU, and Plugin helper applications;
-- main/helper entitlements; and
-- an inside-out ad-hoc signature verified with `codesign --deep --strict`.
+- `Switchboard Dev.app` and its `Info.plist`
+- The pinned CEF framework and resources
+- Dedicated main, Renderer, GPU, Plugin and Alerts helper applications
+- App and helper entitlements, with no JIT entitlements for the Alerts helper
+- An inside-out ad hoc signature verified with `codesign --verify --deep --strict`
 
 The [local media SDK](MEDIA_PLAYBACK.md) uses the same CEF and Chromium revisions with H.264 and AAC enabled at compile time. The bundle builder verifies the selection and its checksum before signing. Chromium handles media decoding, buffering and hardware acceleration in its existing content pipeline. Playback requires no additional Rust bridge, per-tab polling, privileged network requests or always-live browser views.
 
@@ -33,11 +33,15 @@ Startup fails if the process is outside an app bundle or if the framework, resou
 
 Every helper initializes `libcef_sandbox.dylib` before loading the CEF framework, then destroys the sandbox context after `cef_execute_process` returns. The sandbox library and framework handles are owned separately so teardown always unloads CEF before destroying the helper sandbox.
 
+In the browser process, the native `SwitchboardApplication` subclass implements CEF's macOS event protocol before `cef_initialize` chooses a message pump. It tracks nested AppKit events so Chromium can defer unsafe closes. Window close and Quit both ask Rust to close the browsers. Rust waits for the last `OnBeforeClose` callback, releases the profile and UI contexts, and shuts CEF down.
+
 Host-facing C ABI definitions are pinned to CEF `145.0.26` / API `14500`. Normal builds consume a checked-in, version-verified bindgen snapshot for high-risk callback and settings structures; regenerating that snapshot is an explicit developer action and is rejected for another CEF version.
 
 ## Context and scheme isolation
 
 The UI browser uses its own ephemeral request context. Profile contexts use separate direct-child cache paths at `root_cache_path/profile-<profile_id>` with persistent cookies. The direct-child layout satisfies Chromium's profile-path restriction while retaining one storage boundary per Switchboard profile. Content browser creation receives the owning profile context explicitly. Calls into the raw CEF C API transfer an additional reference for ref-counted client and request-context parameters, preserving the host-owned persistent references across browser close and recreation.
+
+CEF transfers one reference for each reference-counted callback argument other than the receiver. The Rust host releases these temporary references when the callback returns, including on early exits. A live page keeps a separate browser reference until its wrapper changes or the matching generation closes. This lets discarded pages release their media and request contexts.
 
 The `app` scheme factory is registered only on the ephemeral UI request context and only for the exact `ui` domain; it is never registered globally or on a profile context. This lets the initial `app://ui` request resolve before `OnAfterCreated` while leaving content contexts without an `app` handler. The bridge separately validates the retained UI browser identity and accepts only the exact `app://ui` origin on its main frame. CEF's navigation handler rejects `app:` in every content frame. Browser-created top-level destinations are restricted to HTTP, HTTPS and `about:blank`. Web addresses containing credentials are rejected. The UI handler accepts only the privileged main frame. Its resource allowlist covers the document, bundled `shell.js`, bundled `shell.css` and profile-scoped PNGs. The CSP limits scripts, styles and images to the same origin and blocks connections, frames, plugins, base URLs and form submissions.
 
