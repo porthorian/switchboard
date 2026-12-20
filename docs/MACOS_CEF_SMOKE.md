@@ -2,12 +2,13 @@
 
 The deterministic Rust suite is necessary but not sufficient. Run this gate against the generated, ad-hoc-signed `.app` with the pinned CEF 145 distribution.
 
+For H.264/AAC, follow the [media playback checks](MEDIA_PLAYBACK.md). They use the same loopback port and isolated state as this guide. Stop the regular fixture server before starting the media server.
+
 ## Build
 
 ```bash
-SWITCHBOARD_BUILD_SMOKE=1 \
-SWITCHBOARD_CEF_DIST=/absolute/path/to/cef_binary_145... \
-./scripts/build_macos_dev_app.sh
+# Set SWITCHBOARD_CEF_DIST only to override the selected media SDK or Dev bundle.
+SWITCHBOARD_BUILD_SMOKE=1 ./scripts/build_macos_dev_app.sh
 codesign --verify --deep --strict "target/dev-bundle/Switchboard Smoke.app"
 ```
 

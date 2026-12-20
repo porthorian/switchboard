@@ -16,6 +16,7 @@ This runbook covers Milestone 10 release readiness tasks for macOS:
 - Xcode command line tools installed
 - App-specific signing identities available in keychain
 - CEF distribution available and tested with the target build
+- Keep the [local H.264/AAC build](MEDIA_PLAYBACK.md) out of release artifacts until the licensing and patent review tracked in [issue #1](https://github.com/porthorian/switchboard/issues/1) is complete
 - Clean release branch with all tests passing
 
 ## 1. Build And Test Gate

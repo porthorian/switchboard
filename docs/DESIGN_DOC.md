@@ -27,6 +27,8 @@ The supported browser launch is a generated `.app`, not `cargo run`. `scripts/bu
 - main/helper entitlements; and
 - an inside-out ad-hoc signature verified with `codesign --deep --strict`.
 
+The [local media SDK](MEDIA_PLAYBACK.md) uses the same CEF and Chromium revisions with H.264 and AAC enabled at compile time. The bundle builder verifies the selection and its checksum before signing. Chromium handles media decoding, buffering and hardware acceleration in its existing content pipeline. Playback requires no additional Rust bridge, per-tab polling, privileged network requests or always-live browser views.
+
 Startup fails if the process is outside an app bundle or if the framework, resources, helper executable, or sandbox library is missing. `cef_settings_t.no_sandbox` is always zero. Normal development and `Switchboard Extension QA.app` use the real macOS Keychain; mock Keychain and password-store overrides are accepted only by `Switchboard Smoke.app`. The extension-QA bundle uses isolated state/cache paths and adds diagnostics and local fixtures without adding product extension controls.
 
 Every helper initializes `libcef_sandbox.dylib` before loading the CEF framework, then destroys the sandbox context after `cef_execute_process` returns. The sandbox library and framework handles are owned separately so teardown always unloads CEF before destroying the helper sandbox.

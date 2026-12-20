@@ -39,9 +39,11 @@ Single-letter shortcuts leave website text fields alone. For a site with its own
 
 ## Development build
 
+For YouTube Live and Twitch, first [build and verify the media SDK](docs/MEDIA_PLAYBACK.md). For a stock build, set `SWITCHBOARD_CEF_DIST` to the absolute path of the pinned CEF distribution. An explicit path takes precedence. Otherwise the build uses the selected media SDK or, on machines without a selected SDK, reuses the framework in the existing Dev bundle.
+
 ```bash
 cargo test
-SWITCHBOARD_CEF_DIST=/absolute/path/to/cef_binary_145... ./scripts/build_macos_dev_app.sh
+./scripts/build_macos_dev_app.sh
 open "target/dev-bundle/Switchboard Dev.app"
 ```
 
@@ -73,12 +75,12 @@ SWITCHBOARD_BUILD_EXTENSION_QA=1 ./scripts/build_macos_dev_app.sh
 
 The QA bundle adds diagnostics and isolation only. It does not add extension controls or perform background Web Store requests. Provider installation remains an explicitly approved, user-initiated manual step; see [the compatibility gate](docs/PASSWORD_EXTENSION_COMPATIBILITY.md).
 
-Media playback note:
-- YouTube Live and other livestreams often require H264/AAC support.
-- The standard packaged CEF framework does not dynamically load a standalone `libffmpeg.dylib`; copying one into the bundle does not enable proprietary codecs.
-- H264/AAC support requires a complete matching CEF build with the appropriate Chromium codec flags and a separate licensing review; see [issue #1](https://github.com/porthorian/switchboard/issues/1).
+### Media playback
 
-Note on macOS keychain prompts:
+The standard CEF 145 framework lacks the H.264 and AAC support many live players need. Switchboard's [local media build](docs/MEDIA_PLAYBACK.md) compiles both codecs into Chromium, tests HTML video and Media Source playback, and packages the complete framework. Copying a standalone `libffmpeg.dylib` into the app cannot enable these codecs. The media build is for local development pending the [distribution review](https://github.com/porthorian/switchboard/issues/1).
+
+### macOS Keychain
+
 - CEF/Chromium uses the login keychain by default (`Chromium Safe Storage` entry).
 - Upstream Chromium does not provide a simple runtime switch for a custom keychain name like `Switchboard`; that requires deeper platform customization.
 - Development builds use the real macOS Keychain. Mock Keychain behavior is limited to the automated smoke bundle.

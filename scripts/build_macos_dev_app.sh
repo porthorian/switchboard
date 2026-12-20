@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root=${0:A:h:h}
 cef_dist=${SWITCHBOARD_CEF_DIST:-}
-cef_stage=""
+media_sdk="$repo_root/target/cef-media-sdk-145"
 build_smoke=${SWITCHBOARD_BUILD_SMOKE:-0}
 build_extension_qa=${SWITCHBOARD_BUILD_EXTENSION_QA:-0}
 
@@ -24,31 +24,22 @@ else
   bundle_id="dev.switchboard.browser"
 fi
 
-cleanup_cef_stage() {
-  if [[ -n "$cef_stage" && -d "$cef_stage" ]]; then
-    rm -rf "$cef_stage"
-  fi
-}
-trap cleanup_cef_stage EXIT
+if [[ -z "$cef_dist" && ( -e "$media_sdk/active.sha256" || -L "$media_sdk/active.sha256" ) ]]; then
+  cef_dist=$(python3 "$repo_root/scripts/build_media_cef.py" check)
+  print -r -- "Using verified H.264/AAC CEF distribution ${cef_dist:t}"
+fi
 
-if [[ -z "$cef_dist" ]]; then
-  bundled_framework="$repo_root/target/dev-bundle/Switchboard Dev.app/Contents/Frameworks/Chromium Embedded Framework.framework"
-  if [[ ! -x "$bundled_framework/Chromium Embedded Framework" ]]; then
-    print -u2 "SWITCHBOARD_CEF_DIST must point at the pinned CEF 145 distribution (no reusable dev-bundle framework was found)"
+if [[ -n "$cef_dist" ]]; then
+  cef_framework="$cef_dist/Release/Chromium Embedded Framework.framework"
+else
+  cef_framework="$repo_root/target/dev-bundle/Switchboard Dev.app/Contents/Frameworks/Chromium Embedded Framework.framework"
+  if [[ ! -x "$cef_framework/Chromium Embedded Framework" ]]; then
+    print -u2 "Build the media SDK or set SWITCHBOARD_CEF_DIST to the pinned CEF 145 distribution"
     exit 2
   fi
-  cef_stage=$(mktemp -d /private/tmp/switchboard-cef.XXXXXX)
-  staged_framework="$cef_stage/Release/Chromium Embedded Framework.framework"
-  mkdir -p "$staged_framework"
-  COPYFILE_DISABLE=1 /usr/bin/tar --exclude='./.DS_Store' \
-    -C "$bundled_framework" -cf "$cef_stage/framework.tar" .
-  COPYFILE_DISABLE=1 /usr/bin/tar -C "$staged_framework" \
-    -xf "$cef_stage/framework.tar"
-  cef_dist="$cef_stage"
   print -r -- "Reusing the CEF framework from the existing dev bundle"
 fi
 
-cef_framework="$cef_dist/Release/Chromium Embedded Framework.framework"
 if [[ ! -x "$cef_framework/Chromium Embedded Framework" ]]; then
   print -u2 "CEF framework is incomplete: $cef_framework"
   exit 2
@@ -57,13 +48,23 @@ fi
 cargo build --manifest-path "$repo_root/Cargo.toml" -p switchboard-app
 
 bundle_root="$repo_root/target/dev-bundle"
-app="$bundle_root/$app_name.app"
+mkdir -p "$bundle_root"
+stage=$(mktemp -d "$bundle_root/.build.XXXXXX")
+destination="$bundle_root/$app_name.app"
+app="$stage/$app_name.app"
+cleanup_stage() {
+  if [[ -e "$stage/previous.app" && ! -e "$destination" ]]; then
+    mv "$stage/previous.app" "$destination" || return 1
+  fi
+  rm -rf "$stage"
+}
+trap cleanup_stage EXIT
+
 contents="$app/Contents"
 frameworks="$contents/Frameworks"
 macos="$contents/MacOS"
 resources="$contents/Resources"
 
-rm -rf "$app"
 mkdir -p "$frameworks" "$macos" "$resources"
 cp "$repo_root/packaging/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $app_name" "$contents/Info.plist"
@@ -99,4 +100,9 @@ done
 codesign --force --sign - --entitlements "$repo_root/packaging/macos/app.entitlements" "$app"
 codesign --verify --deep --strict "$app"
 
-print -r -- "$app"
+# Keep the last working bundle intact until its replacement passes signing.
+if [[ -e "$destination" ]]; then
+  mv "$destination" "$stage/previous.app"
+fi
+mv "$app" "$destination"
+print -r -- "$destination"
