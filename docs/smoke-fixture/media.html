@@ -15,15 +15,16 @@
   .fail { color: #fda59e; }
 </style>
 <h1>Media playback</h1>
-<table>
-  <thead><tr><th>Codec</th><th>HTML video</th><th>Media Source</th></tr></thead>
-  <tbody></tbody>
-</table>
 <p><button>Run again</button> <span role="status"></span></p>
+<!-- Keep the playing video in view even in the 640 × 480 smoke window. -->
 <video playsinline hidden></video>
 <p id="file"></p>
 <p id="stream"></p>
 <p id="estimate"></p>
+<table>
+  <thead><tr><th>Codec</th><th>HTML video</th><th>Media Source</th></tr></thead>
+  <tbody></tbody>
+</table>
 <script>
   const button = document.querySelector('button');
   const video = document.querySelector('video');

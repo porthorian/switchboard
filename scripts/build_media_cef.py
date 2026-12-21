@@ -32,7 +32,8 @@ DEPOT_COMMIT = "fb0b652edba70f5c4ac867f3beca9e535f905b4c"
 CEF_URL = "https://github.com/chromiumembedded/cef.git"
 CHROMIUM_URL = "https://chromium.googlesource.com/chromium/src.git"
 DEPOT_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
-GN_DEFINES = 'proprietary_codecs=true ffmpeg_branding="Chrome" symbol_level=0'
+GN_DEFINES = ('is_official_build=true proprietary_codecs=true ffmpeg_branding="Chrome" '
+              'symbol_level=0 enable_dsyms=false')
 
 
 def run(cwd, *args):
@@ -109,6 +110,39 @@ def sync():
         marker.write_text(revisions)
 
 
+def download_verified(url, destination, expected):
+    if destination.is_file() and sha256(destination) == expected:
+        return
+    with tempfile.TemporaryDirectory(dir=WORK) as stage:
+        download = Path(stage) / destination.name
+        run(WORK, "curl", "--fail", "--location", "--proto", "=https",
+            "--proto-redir", "=https", "--retry", "3", "--output", download, url)
+        if sha256(download) != expected:
+            raise ValueError(f"SHA-256 mismatch for {destination.name}")
+        download.replace(destination)
+
+
+def prepare_profiles():
+    # Fetch only the release optimization profiles used on this architecture.
+    build = SRC / "chrome/build"
+    name = (build / "mac-arm.pgo.txt").read_text().strip()
+    if not re.fullmatch(r"chrome-mac-arm-[a-f0-9-]+\.profdata", name):
+        raise ValueError("Unexpected arm64 PGO profile name")
+    profiles = build / "pgo_profiles"
+    profiles.mkdir(exist_ok=True)
+    download_verified(
+        "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/" + name,
+        profiles / name, "a9751136672a19b95e60e298fae4c76a345b6e0e6e108be1d5f3c2aa83da64c5",
+    )
+    # The pinned v8/BUILD.gn shares the x64 builtins profile with arm64.
+    builtins = SRC / "v8/tools/builtins-pgo/profiles"
+    builtins.mkdir(exist_ok=True)
+    download_verified(
+        "https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/14.5.201.9/x64.profile",
+        builtins / "x64.profile", "66ba268936b84be1abce0578b8e04e2b1e93b6f35cf7a52cdfb02d6408d111f6",
+    )
+
+
 def prepare_client_menu():
     # ibtool is exclusive to Xcode. Reuse only the two compiled menu resources
     # from the upstream client built at the exact same CEF revision.
@@ -123,15 +157,8 @@ def prepare_client_menu():
     client = f"cef_binary_{CEF_VERSION}_macosarm64_client"
     archive = WORK / "cefclient.tar.bz2"
     expected = "90f3c8b589ee731ca85e963128138e51634d438ef94af0868401f14fbd1f61e5"
-    if not archive.is_file() or sha256(archive) != expected:
-        url = "https://cef-builds.spotifycdn.com/" + quote(client) + ".tar.bz2"
-        with tempfile.TemporaryDirectory(dir=WORK) as stage:
-            download = Path(stage) / archive.name
-            run(WORK, "curl", "--fail", "--location", "--proto", "=https",
-                "--proto-redir", "=https", "--retry", "3", "--output", download, url)
-            if sha256(download) != expected:
-                raise ValueError("Unexpected upstream client archive")
-            download.replace(archive)
+    url = "https://cef-builds.spotifycdn.com/" + quote(client) + ".tar.bz2"
+    download_verified(url, archive, expected)
     prefix = client + "/Release/cefclient.app/Contents/Resources/English.lproj/MainMenu.nib/"
     menu.mkdir(parents=True, exist_ok=True)
     with tarfile.open(archive, "r|bz2") as source:
@@ -169,14 +196,21 @@ def build():
     if not (WORK / "hooks-complete").exists():
         run(SRC.parent, "gclient", "runhooks")
         (WORK / "hooks-complete").touch()
+    prepare_profiles()
+    # An interrupted incremental build can leave an older, runnable client
+    # next to freshly generated GN settings. Only package a completed pair.
+    receipt = OUT / "switchboard-built.sha256"
+    receipt.unlink(missing_ok=True)
     run(CEF, "python3", "tools/gclient_hook.py")
-    check_args(OUT / "args.gn")
+    check_args(OUT / "args.gn", optimized=True)
     run(SRC, "autoninja", "-C", "out/" + CONFIG, "cefclient")
+    check_playback_build(OUT)
+    receipt.write_text(build_receipt(OUT))
     print("Test this build with the loopback media fixture before packaging.")
     print(OUT / "cefclient.app")
 
 
-def check_args(path):
+def check_args(path, *, optimized=False):
     # gclient_hook.py generates one literal assignment per line.
     pairs = re.findall(r"(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.*)$", path.read_text())
     args = dict(pairs)
@@ -186,9 +220,28 @@ def check_args(path):
         "target_cpu": '"arm64"', "is_debug": "false", "is_component_build": "false",
         "proprietary_codecs": "true", "ffmpeg_branding": '"Chrome"',
     }
+    # Existing diagnostic SDKs remain usable. New builds and packages must
+    # use CEF's optimized release settings.
+    if optimized:
+        expected.update(is_official_build="true", disable_fieldtrial_testing_config="true",
+                        enable_dsyms="false", symbol_level="0")
     for key, value in expected.items():
         if args.get(key) != value:
             raise ValueError(f"Missing {key}={value} in {path}")
+
+
+def check_playback_build(out):
+    # args.gn records the request. Check what the pinned build actually produced.
+    check_args(out / "args.gn", optimized=True)
+    flags = (out / "gen/media/media_buildflags.h").read_text().splitlines()
+    for name in ("USE_PROPRIETARY_CODECS", "ENABLE_FFMPEG_VIDEO_DECODERS",
+                 "ENABLE_HLS_DEMUXER", "ENABLE_MSE_MPEG2TS_STREAM_PARSER"):
+        if f"#define BUILDFLAG_INTERNAL_{name}() (1)" not in flags:
+            raise ValueError(f"Media feature {name} was not enabled")
+    for name in ("aacdec.o", "h264dec.o"):
+        path = out / "obj/third_party/ffmpeg/ffmpeg_internal" / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"Missing compiled decoder {name}")
 
 
 def check_dist(dist):
@@ -227,6 +280,8 @@ def sha256(path):
 
 def digest(directory):
     """Hash sorted file names and contents, including resources and build args."""
+    if not directory.is_dir() or directory.is_symlink():
+        raise ValueError(f"Expected a real directory at {directory}")
     result = hashlib.sha256()
     for path in sorted(directory.rglob("*")):
         if path.is_symlink():
@@ -238,6 +293,23 @@ def digest(directory):
         name = path.relative_to(directory).as_posix()
         result.update(f"{sha256(path)}  {name}\n".encode())
     return result.hexdigest()
+
+
+def build_receipt(out):
+    framework = out / "cefclient.app/Contents/Frameworks" / FRAMEWORK / "Versions/A"
+    return framework_receipt(out / "args.gn", framework)
+
+
+def framework_receipt(args, framework):
+    return sha256(args) + "  args.gn\n" + digest(framework) + "  framework\n"
+
+
+def check_built_client(out):
+    receipt = out / "switchboard-built.sha256"
+    expected = receipt.read_text() if receipt.is_file() else None
+    if not expected or expected != build_receipt(out):
+        raise ValueError("Incomplete or changed client. Rebuild and test cefclient before packaging.")
+    return expected
 
 
 def verified_sdk():
@@ -257,7 +329,8 @@ def package():
     check_checkout(DEPOT, DEPOT_URL, DEPOT_COMMIT)
     check_checkout(SRC, CHROMIUM_URL, CHROMIUM_COMMIT)
     check_checkout(CEF, CEF_URL, CEF_COMMIT)
-    check_args(OUT / "args.gn")
+    check_playback_build(OUT)
+    tested = check_built_client(OUT)
     if SDK.is_symlink():
         raise ValueError("Expected a local SDK directory")
     SDK.mkdir(exist_ok=True)
@@ -270,6 +343,8 @@ def package():
         dist = Path(stage) / "media_minimal"
         shutil.copyfile(OUT / "args.gn", dist / "args.gn")
         check_dist(dist)
+        if framework_receipt(dist / "args.gn", dist / "Release" / FRAMEWORK) != tested:
+            raise ValueError("Packaged framework or settings differ from the cefclient build")
         checksum = digest(dist)
         destination = SDK / checksum
         if not destination.exists():

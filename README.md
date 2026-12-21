@@ -79,7 +79,7 @@ The QA bundle adds diagnostics and isolation only. It does not add extension con
 
 ### Media playback
 
-The standard CEF 145 framework lacks the H.264 and AAC support many live players need. Switchboard's [local media build](docs/MEDIA_PLAYBACK.md) compiles both codecs into Chromium, tests HTML video and Media Source playback, and packages the complete framework. Copying a standalone `libffmpeg.dylib` into the app cannot enable these codecs. The media build is for local development pending the [distribution review](https://github.com/porthorian/switchboard/issues/1).
+The standard CEF 145 framework lacks the H.264 and AAC support many live players need. Switchboard's [local media build](docs/MEDIA_PLAYBACK.md) compiles both codecs into Chromium, tests HTML video and Media Source playback, and packages the complete framework. Copying a standalone `libffmpeg.dylib` into the app cannot enable these codecs. Use this build only for controlled tests. The [pinned Chromium revision predates a media security fix](docs/MEDIA_PLAYBACK.md), and [distribution review](https://github.com/porthorian/switchboard/issues/1) remains open.
 
 ### macOS Keychain
 

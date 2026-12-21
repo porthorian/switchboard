@@ -1,5 +1,6 @@
 """Offline regression checks for the media SDK selection used at bundle time."""
 
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,6 +10,9 @@ import build_media_cef as media
 
 
 class MediaSdkTests(unittest.TestCase):
+    RELEASE_FLAGS = ('is_official_build=true\ndisable_fieldtrial_testing_config=true\n'
+                     'enable_dsyms=false\nsymbol_level=0\n')
+
     def setUp(self):
         target = media.ROOT / "target"
         target.mkdir(exist_ok=True)
@@ -35,6 +39,36 @@ class MediaSdkTests(unittest.TestCase):
         self.assertIn(f'CEF_VERSION: &str = "{media.CEF_VERSION}"', bindings)
         self.assertIn("CEF_API_VERSION: i32 = 14500;", bindings)
 
+    def test_reuse_only_verified_downloads(self):
+        profile = self.dist / "mac-arm.profdata"
+        data = b"matching optimization profile"
+        checksum = hashlib.sha256(data).hexdigest()
+        profile.write_bytes(b"previous download")
+        with patch.object(media, "WORK", media.SDK), patch.object(media, "run") as fetch:
+            def download(*args):
+                args[-2].write_bytes(b"truncated")
+
+            fetch.side_effect = download
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                media.download_verified("https://example.invalid/profile", profile, checksum)
+            self.assertEqual(profile.read_bytes(), b"previous download")
+
+            fetch.side_effect = lambda *args: args[-2].write_bytes(data)
+            media.download_verified("https://example.invalid/profile", profile, checksum)
+            self.assertEqual(profile.read_bytes(), data)
+            fetch.reset_mock()
+            media.download_verified("https://example.invalid/profile", profile, checksum)
+            fetch.assert_not_called()
+
+    def test_reject_profile_name_outside_build_directory(self):
+        build = self.dist / "chrome/build"
+        build.mkdir(parents=True)
+        (build / "mac-arm.pgo.txt").write_text("../external.profdata")
+        with patch.object(media, "SRC", self.dist), patch.object(media, "download_verified") as fetch:
+            with self.assertRaisesRegex(ValueError, "PGO profile name"):
+                media.prepare_profiles()
+            fetch.assert_not_called()
+
     def test_gn_requires_both_flags_and_release_arm64(self):
         path = self.dist / "args.gn"
         media.check_args(path)
@@ -49,6 +83,54 @@ class MediaSdkTests(unittest.TestCase):
                 path.write_text(invalid)
                 media.check_args(path)
 
+    def test_new_builds_must_use_release_optimizations(self):
+        path = self.dist / "args.gn"
+        valid = path.read_text() + self.RELEASE_FLAGS
+        path.write_text(valid)
+        media.check_args(path, optimized=True)
+        for line in self.RELEASE_FLAGS.splitlines():
+            with self.subTest(removed=line), self.assertRaises(ValueError):
+                path.write_text(valid.replace(line, ""))
+                media.check_args(path, optimized=True)
+
+    def test_requested_flags_are_insufficient_without_decoder_outputs(self):
+        path = self.dist / "args.gn"
+        path.write_text(path.read_text() + self.RELEASE_FLAGS)
+        header = self.dist / "gen/media/media_buildflags.h"
+        header.parent.mkdir(parents=True)
+        flags = ["USE_PROPRIETARY_CODECS", "ENABLE_FFMPEG_VIDEO_DECODERS",
+                 "ENABLE_HLS_DEMUXER", "ENABLE_MSE_MPEG2TS_STREAM_PARSER"]
+        header.write_text("".join(f"#define BUILDFLAG_INTERNAL_{name}() (1)\n" for name in flags))
+        objs = self.dist / "obj/third_party/ffmpeg/ffmpeg_internal"
+        objs.mkdir(parents=True)
+        for name in ("aacdec.o", "h264dec.o"):
+            with self.assertRaisesRegex(ValueError, name):
+                media.check_playback_build(self.dist)
+            (objs / name).write_bytes(b"object")
+        media.check_playback_build(self.dist)
+        header.write_text(header.read_text().replace("ENABLE_HLS_DEMUXER() (1)", "ENABLE_HLS_DEMUXER() (0)"))
+        with self.assertRaisesRegex(ValueError, "ENABLE_HLS_DEMUXER"):
+            media.check_playback_build(self.dist)
+
+    def test_package_requires_the_completed_framework_and_its_build_settings(self):
+        out = self.dist
+        framework = out / "cefclient.app/Contents/Frameworks" / media.FRAMEWORK / "Versions/A"
+        framework.mkdir(parents=True)
+        binary = framework / "Chromium Embedded Framework"
+        binary.write_bytes(b"first build")
+        receipt = out / "switchboard-built.sha256"
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            media.check_built_client(out)
+        receipt.write_text(media.build_receipt(out))
+        self.assertEqual(media.check_built_client(out), receipt.read_text())
+        binary.write_bytes(b"changed build")
+        with self.assertRaisesRegex(ValueError, "changed client"):
+            media.check_built_client(out)
+        binary.write_bytes(b"first build")
+        (out / "args.gn").write_text("new settings")
+        with self.assertRaisesRegex(ValueError, "changed client"):
+            media.check_built_client(out)
+
     def test_sdk_change_invalidates_selection(self):
         resources = self.dist / "Release" / media.FRAMEWORK / "Resources"
         resources.mkdir(parents=True)
@@ -60,6 +142,34 @@ class MediaSdkTests(unittest.TestCase):
         (self.dist / "Release" / media.FRAMEWORK / "Resources/resources.pak").write_bytes(b"edit")
         with self.assertRaisesRegex(ValueError, "checksum mismatch"):
             media.verified_sdk()
+
+    def test_distribution_must_match_tested_client_before_switching_sdk(self):
+        out = self.dist
+        framework = out / "cefclient.app/Contents/Frameworks" / media.FRAMEWORK / "Versions/A"
+        framework.mkdir(parents=True)
+        binary = framework / "Chromium Embedded Framework"
+        binary.write_bytes(b"tested")
+        (out / "switchboard-built.sha256").write_text(media.build_receipt(out))
+        media.ACTIVE.write_text("a" * 64 + "\n")
+
+        def make_distrib(*args):
+            dest = next(arg.split("=", 1)[1] for arg in args if str(arg).startswith("--output-dir="))
+            copied = Path(dest) / "media_minimal/Release" / media.FRAMEWORK
+            copied.mkdir(parents=True)
+            (copied / binary.name).write_bytes(payload)
+
+        with patch.object(media, "OUT", out), patch.object(media, "check_checkout"), \
+                patch.object(media, "check_playback_build"), patch.object(media, "check_dist"), \
+                patch.object(media, "run", side_effect=make_distrib), patch("builtins.print"):
+            payload = b"different"
+            with self.assertRaisesRegex(ValueError, "differ from the cefclient build"):
+                media.package()
+            self.assertEqual(media.ACTIVE.read_text().strip(), "a" * 64)
+            payload = binary.read_bytes()
+            media.package()
+            selected = media.verified_sdk()
+            self.assertEqual((selected / "Release" / media.FRAMEWORK / binary.name).read_bytes(), payload)
+            self.assertEqual((selected / "args.gn").read_bytes(), (out / "args.gn").read_bytes())
 
     def test_checksum_cannot_select_an_arbitrary_path(self):
         media.ACTIVE.write_text("../other-sdk\n")
