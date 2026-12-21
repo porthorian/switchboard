@@ -47,6 +47,8 @@ cargo test
 open "target/dev-bundle/Switchboard Dev.app"
 ```
 
+For local performance checks, run `./scripts/build_macos_dev_app.sh --release` to optimize the Rust host and its helpers. The default build keeps Rust debug information for development.
+
 The browser must run from the generated `.app`. Bare `cargo run` is intentionally rejected because it cannot provide the required CEF helper applications, framework resources, sandbox library, entitlements, or signing order. The bundle locates CEF and its dedicated helper automatically.
 
 The development build uses the regular profile by default. To try the browser with temporary data, follow the [isolated Smoke instructions](docs/MACOS_CEF_SMOKE.md). Opening a supported older database migrates it to schema v4. Make a backup before testing against data you need to use with an older build.

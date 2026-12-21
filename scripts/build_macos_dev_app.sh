@@ -6,6 +6,15 @@ cef_dist=${SWITCHBOARD_CEF_DIST:-}
 media_sdk="$repo_root/target/cef-media-sdk-145"
 build_smoke=${SWITCHBOARD_BUILD_SMOKE:-0}
 build_extension_qa=${SWITCHBOARD_BUILD_EXTENSION_QA:-0}
+rust_dir=debug
+cargo_flags=()
+if [[ "$#" == 1 && "$1" == --release ]]; then
+  rust_dir=release
+  cargo_flags=(--release)
+elif (( $# )); then
+  print -u2 "Usage: $0 [--release]"
+  exit 2
+fi
 
 if [[ ("$build_smoke" == "1" || "$build_smoke" == "true") && \
       ("$build_extension_qa" == "1" || "$build_extension_qa" == "true") ]]; then
@@ -45,7 +54,8 @@ if [[ ! -x "$cef_framework/Chromium Embedded Framework" ]]; then
   exit 2
 fi
 
-cargo build --manifest-path "$repo_root/Cargo.toml" -p switchboard-app
+cargo build --manifest-path "$repo_root/Cargo.toml" -p switchboard-app "${cargo_flags[@]}"
+rust_binary="$repo_root/target/$rust_dir/switchboard-app"
 
 bundle_root="$repo_root/target/dev-bundle"
 mkdir -p "$bundle_root"
@@ -70,7 +80,7 @@ cp "$repo_root/packaging/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $app_name" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_name" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$contents/Info.plist"
-cp "$repo_root/target/debug/switchboard-app" "$macos/switchboard-app"
+cp "$rust_binary" "$macos/switchboard-app"
 ditto "$cef_framework" "$frameworks/Chromium Embedded Framework.framework"
 
 helper_names=(
@@ -86,7 +96,7 @@ for helper_name in $helper_names; do
   helper_contents="$helper_app/Contents"
   mkdir -p "$helper_contents/MacOS"
   cp "$repo_root/packaging/macos/Helper-Info.plist" "$helper_contents/Info.plist"
-  cp "$repo_root/target/debug/switchboard-app" "$helper_contents/MacOS/$helper_name"
+  cp "$rust_binary" "$helper_contents/MacOS/$helper_name"
   /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $helper_name" "$helper_contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $helper_name" "$helper_contents/Info.plist"
   /usr/libexec/PlistBuddy -c "Set :CFBundleName $helper_name" "$helper_contents/Info.plist"

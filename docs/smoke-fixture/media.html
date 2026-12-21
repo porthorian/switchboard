@@ -23,6 +23,7 @@
 <video playsinline hidden></video>
 <p id="file"></p>
 <p id="stream"></p>
+<p id="estimate"></p>
 <script>
   const button = document.querySelector('button');
   const video = document.querySelector('video');
@@ -33,7 +34,8 @@
     ['H.264 Baseline', 'video/mp4; codecs="avc1.42E01E"'],
     ['H.264 Main', 'video/mp4; codecs="avc1.4D401F"'],
     ['H.264 High', 'video/mp4; codecs="avc1.640028"'],
-    ['H.264 + AAC-LC', 'video/mp4; codecs="avc1.64001F,mp4a.40.2"']
+    ['H.264 Main + AAC-LC', 'video/mp4; codecs="avc1.4D4020,mp4a.40.2"'],
+    ['H.264 High + AAC-LC', 'video/mp4; codecs="avc1.64002A,mp4a.40.2"']
   ];
 
   const supported = types.map(([label, type]) => {
@@ -49,8 +51,21 @@
     return {label, file, stream};
   });
 
-  // Append the init segment and each
-  // fragment separately so that a passing file decoder alone cannot pass MSE.
+  // This is Chromium's prediction for a typical Twitch source rendition.
+  // It is supplemental. Only actual playback can pass the decode checks.
+  async function estimatePlayback() {
+    if (!navigator.mediaCapabilities) return;
+    const {supported, smooth, powerEfficient} = await navigator.mediaCapabilities.decodingInfo({
+      type: 'media-source',
+      video: {contentType: 'video/mp4; codecs="avc1.64002A"', width: 1920, height: 1080,
+        bitrate: 8000000, framerate: 60},
+      audio: {contentType: 'audio/mp4; codecs="mp4a.40.2"', channels: '2',
+        bitrate: 128000, samplerate: 48000}
+    });
+    return {supported, smooth, powerEfficient};
+  }
+
+  // Append the initialization segment and each fragment separately to test MSE.
   function fragments(data) {
     const view = new DataView(data);
     const offsets = [0];
@@ -76,7 +91,7 @@
       data, start, (offsets[i + 1] ?? data.byteLength) - start))};
   }
 
-  function play(data, analyser, streaming) {
+  function play(data, streaming, fileDuration) {
     const samples = new Float32Array(analyser.fftSize);
     const source = streaming ? new MediaSource() : new Blob([data], {type: 'video/mp4'});
     const url = URL.createObjectURL(source);
@@ -87,23 +102,71 @@
       let audio = false;
       let frames = 0;
       let firstTime;
+      let changes = 0;
+      let previous;
+      let refills = 0;
+      let stalls = 0;
+      const canvas = document.createElement('canvas');
+      canvas.width = 16;
+      canvas.height = 9;
+      const pixels = canvas.getContext('2d', {willReadFrequently: true});
+
+      function checkAudio() {
+        if (audio || video.currentTime <= 0.1) return;
+        analyser.getFloatTimeDomainData(samples);
+        audio = samples.some(value => Math.abs(value) > 0.0001);
+      }
+      function observedEnough(seconds) {
+        // MSE duration can grow as fragments arrive. The file gives us the
+        // duration of a custom clip before we start its streaming check.
+        const duration = streaming ? fileDuration : video.duration;
+        return seconds >= (Number.isFinite(duration) && duration >= 6 ? 5 : 1);
+      }
+      function success(description) {
+        const quality = video.getVideoPlaybackQuality();
+        const summary = description + ' · ' + quality.droppedVideoFrames + ' of ' +
+          quality.totalVideoFrames + ' dropped · ' + stalls + ' stalls' +
+          (streaming ? ' · ' + refills + ' refills' : '');
+        resolve({summary, duration: video.duration});
+      }
+      // A locked or occluded window may suppress presentation callbacks.
+      // Count distinct decoded frames separately from presented frames.
+      function sample() {
+        checkAudio();
+        if (frames >= 4 || video.readyState < 2 || !pixels) return;
+        pixels.drawImage(video, 0, 0, canvas.width, canvas.height);
+        const current = pixels.getImageData(0, 0, canvas.width, canvas.height).data;
+        if (previous && current.some((value, i) => value !== previous[i])) changes++;
+        previous = current;
+        if (changes >= 3 && audio && observedEnough(video.currentTime)) {
+          success('Decoded motion and audio · ' + changes + ' frame changes');
+        }
+      }
+      function failure(reason) {
+        const quality = video.getVideoPlaybackQuality();
+        const details = [document.visibilityState, frames + ' presented',
+          quality.totalVideoFrames + ' total', changes + ' changes', 'audio ' + audio,
+          context.state, Math.round(video.currentTime * 1000) + ' ms'];
+        reject(Error(reason + ' · ' + details.join(', ')));
+      }
       function measure(_, metadata) {
         frames++;
         firstTime ??= metadata.mediaTime;
         const elapsed = metadata.mediaTime - firstTime;
-        if (!audio && elapsed > 0.1) {
-          analyser.getFloatTimeDomainData(samples);
-          audio = samples.some(value => Math.abs(value) > 0.0001);
-        }
-        if (audio && frames >= 4 && elapsed >= 1) {
-          resolve(frames + ' frames and decoded audio');
+        checkAudio();
+        if (audio && frames >= 4 && observedEnough(elapsed)) {
+          success(frames + ' presented frames and decoded audio');
         } else {
           frame = video.requestVideoFrameCallback(measure);
         }
       }
-      video.addEventListener('error', () => reject(Error(video.error.message)), options);
-      video.addEventListener('ended', () => reject(Error('Missing frames or audio')), options);
-      timer = setTimeout(() => reject(Error('Playback timed out')), 12000);
+      video.addEventListener('error', () => reject(Error(video.error?.message || 'Media error')), options);
+      video.addEventListener('timeupdate', sample, options);
+      video.addEventListener('waiting', () => {
+        if (video.currentTime > 0.1) stalls++;
+      }, options);
+      video.addEventListener('ended', () => failure('Missing frames or audio'), options);
+      timer = setTimeout(() => failure('Playback timed out'), 12000);
       if (streaming) {
         const {type, chunks} = fragments(data);
         source.addEventListener('sourceopen', () => {
@@ -112,11 +175,18 @@
             buffer.addEventListener('error', () => reject(Error('Segment rejected')), options);
             function append() {
               try {
-                if (chunks.length) buffer.appendBuffer(chunks.shift());
-                else source.endOfStream();
+                if (source.readyState !== 'open' || buffer.updating) return;
+                if (!chunks.length) return source.endOfStream();
+                // Refill during playback like a live player. Hold about two
+                // seconds ahead, then let timeupdate request the next segment.
+                const ranges = buffer.buffered;
+                if (ranges.length && ranges.end(ranges.length - 1) > video.currentTime + 2) return;
+                if (video.currentTime > 0.1) refills++;
+                buffer.appendBuffer(chunks.shift());
               } catch (error) { reject(error); }
             }
             buffer.addEventListener('updateend', append, options);
+            video.addEventListener('timeupdate', append, options);
             append();
           } catch (error) { reject(error); }
         }, {...options, once: true});
@@ -147,7 +217,7 @@
     const advertised = supported.every(item => item.file !== 'no' && item.stream === 'yes');
     statusLine.textContent = 'Checking playback…';
     statusLine.className = '';
-    for (const id of ['file', 'stream']) document.getElementById(id).textContent = '';
+    for (const id of ['file', 'stream', 'estimate']) document.getElementById(id).textContent = '';
     try {
       void context.resume();
       const response = await fetch('/file.mp4');
@@ -159,14 +229,20 @@
         return;
       }
       if (!response.ok) throw Error('Start the media fixture server with an MP4.');
+      let estimate;
+      // The optional estimate must never hold up the test or mutate a later run.
+      estimatePlayback().then(info => { estimate = info; }).catch(() => {});
       video.hidden = false;
       results.pass = advertised;
+      let fileDuration;
       for (const [id, label] of [['file', 'MP4'], ['stream', 'Media Source']]) {
         const line = document.getElementById(id);
         try {
           const clip = id === 'file' ? response : await fetch('/stream.mp4');
           if (!clip.ok) throw Error('Missing local MP4');
-          results[id] = await play(await clip.arrayBuffer(), analyser, id === 'stream');
+          const playback = await play(await clip.arrayBuffer(), id === 'stream', fileDuration);
+          if (id === 'file') fileDuration = playback.duration;
+          results[id] = playback.summary;
           line.className = 'pass';
         } catch (error) {
           results.pass = false;
@@ -175,6 +251,12 @@
         }
         line.textContent = label + ' · ' + results[id];
       }
+      if (estimate) {
+        results.estimate1080p60 = estimate;
+        document.getElementById('estimate').textContent = '1080p60 estimate · ' +
+          (estimate.supported ? 'smooth ' + estimate.smooth + ' · power efficient ' +
+            estimate.powerEfficient : 'unsupported');
+      }
       statusLine.textContent = results.pass ? 'Playback passed'
         : advertised ? 'Playback failed. Click Run again if autoplay was blocked.'
         : 'Missing media support.';
@@ -182,6 +264,7 @@
       statusLine.textContent = error.message;
     } finally {
       if (!statusLine.className) statusLine.className = results.pass ? 'pass' : 'fail';
+      video.hidden = true;
       button.disabled = false;
       if (location.hostname === '127.0.0.1') {
         await fetch('/report', {method: 'POST', headers: {'Content-Type': 'application/json'},
