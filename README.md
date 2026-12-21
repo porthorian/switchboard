@@ -39,7 +39,7 @@ Single-letter shortcuts leave website text fields alone. For a site with its own
 
 ## Development build
 
-For YouTube Live and Twitch, first [build and verify the media SDK](docs/MEDIA_PLAYBACK.md). For a stock build, set `SWITCHBOARD_CEF_DIST` to the absolute path of the pinned CEF distribution. An explicit path takes precedence. Otherwise the build uses the selected media SDK or, on machines without a selected SDK, reuses the framework in the existing Dev bundle.
+For YouTube Live and Twitch, first [build and verify the media SDK](docs/MEDIA_PLAYBACK.md). For a stock build, set `SWITCHBOARD_CEF_DIST` to the absolute path of the pinned CEF distribution. An explicit path takes precedence. Otherwise the build uses the selected media SDK or, on machines without a selected SDK, reuses a matching framework in the existing Dev bundle. When upgrading from an older CEF release, rebuild the media SDK or select the new stock distribution first.
 
 ```bash
 cargo test
@@ -58,7 +58,7 @@ Optional overrides:
 - `SWITCHBOARD_CEF_RESOURCES_DIR`
 - `SWITCHBOARD_CEF_BROWSER_SUBPROCESS`
 - `SWITCHBOARD_CEF_MAIN_BUNDLE_PATH`
-- `SWITCHBOARD_CEF_API_VERSION` (defaults to `14500`; set explicitly if using a different CEF build)
+- `SWITCHBOARD_CEF_API_VERSION` (leave unset or set to `15800` to match the pinned bindings)
 - `SWITCHBOARD_CEF_ROOT_CACHE_PATH`
 - `SWITCHBOARD_CEF_TMPDIR`
 - `SWITCHBOARD_STATE_DB_PATH` (absolute development/smoke database path; defaults to Application Support)
@@ -71,7 +71,7 @@ For the fail-closed password-extension compatibility gate, build the dedicated r
 
 ```bash
 SWITCHBOARD_BUILD_EXTENSION_QA=1 ./scripts/build_macos_dev_app.sh
-./scripts/check_password_extension_surface.sh target/cef-sdk-145
+./scripts/check_password_extension_surface.sh target/cef-sdk-158
 ./scripts/run_password_extension_qa.sh
 ```
 
@@ -79,12 +79,14 @@ The QA bundle adds diagnostics and isolation only. It does not add extension con
 
 ### Media playback
 
-The standard CEF 145 framework lacks the H.264 and AAC support many live players need. Switchboard's [local media build](docs/MEDIA_PLAYBACK.md) compiles both codecs into Chromium, tests HTML video and Media Source playback, and packages the complete framework. Copying a standalone `libffmpeg.dylib` into the app cannot enable these codecs. Use this build only for controlled tests. The [pinned Chromium revision predates a media security fix](docs/MEDIA_PLAYBACK.md), and [distribution review](https://github.com/porthorian/switchboard/issues/1) remains open.
+The standard CEF 158 framework lacks the H.264 and AAC support many live players need. Switchboard's [local media build](docs/MEDIA_PLAYBACK.md) compiles both codecs into Chromium, tests HTML video and Media Source playback, and packages the complete framework. Copying a standalone `libffmpeg.dylib` into the app cannot enable these codecs. Keep this development build local while [distribution review](https://github.com/porthorian/switchboard/issues/1) remains open. Security updates require rebuilding the pinned engine.
 
 ### macOS Keychain
 
+**Upgrading from CEF 145?** Be prepared to sign back in to sites. [Chromium protects custom data directories separately](https://github.com/chromium/chromium/blob/5ff9b21a37fbc784561076fb23670ae4694bb605/chrome/common/chrome_features.cc#L61-L65), including the directory Switchboard uses. In isolated upgrade tests the workspace, pages and local storage carried over, but an old cookie was unavailable. Cookies created on CEF 158 persisted after restart.
+
 - CEF/Chromium uses the login keychain by default (`Chromium Safe Storage` entry).
-- Upstream Chromium does not provide a simple runtime switch for a custom keychain name like `Switchboard`; that requires deeper platform customization.
+- Switchboard leaves CEF’s Keychain service and account names empty so Chromium uses its default Keychain item.
 - Development builds use the real macOS Keychain. Mock Keychain behavior is limited to the automated smoke bundle.
 
 ## Current product scope
@@ -95,9 +97,9 @@ This is a development alpha. Cloud sync, AI features, automatic updates, and pub
 
 ## CEF bindings generation
 
-Normal builds consume the checked-in bindings snapshot generated from CEF `145.0.26+g6ed7554+chromium-145.0.7632.110` with API version `14500`. Regeneration is an explicit developer action and rejects a mismatched distribution.
+Normal builds consume the checked-in bindings snapshot generated from CEF `158.0.7+g8900448+chromium-158.0.8127.108` with API version `15800`. Regeneration is an explicit developer action and rejects a mismatched distribution.
 
 ```bash
-./scripts/generate_cef_bindings.sh /absolute/path/to/cef_binary_145...
-./scripts/generate_cef_bindings.sh --check /absolute/path/to/cef_binary_145...
+./scripts/generate_cef_bindings.sh /absolute/path/to/cef_binary_158...
+./scripts/generate_cef_bindings.sh --check /absolute/path/to/cef_binary_158...
 ```

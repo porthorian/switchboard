@@ -8,7 +8,7 @@ use crate::raw::{
     cef_api_hash_fn, cef_api_version_fn, cef_browser_host_create_browser_fn, cef_currently_on_fn,
     cef_do_message_loop_work_fn, cef_execute_process_fn, cef_initialize_fn, cef_post_task_fn,
     cef_quit_message_loop_fn, cef_request_context_create_context_fn, cef_run_message_loop_fn,
-    cef_shutdown_fn, cef_string_utf16_clear_fn, cef_string_utf16_set_fn,
+    cef_shutdown_fn, cef_string_utf16_clear_fn, cef_string_utf16_set_fn, cef_version_info_fn,
 };
 
 #[cfg(target_os = "macos")]
@@ -47,6 +47,7 @@ impl std::error::Error for CefLoadError {}
 
 #[derive(Clone, Copy)]
 pub struct CefApi {
+    pub cef_version_info: cef_version_info_fn,
     pub cef_api_hash: cef_api_hash_fn,
     pub cef_api_version: cef_api_version_fn,
     pub cef_execute_process: cef_execute_process_fn,
@@ -189,6 +190,7 @@ impl CefLibrary {
                     &load,
                     "cef_string_userfree_utf16_free",
                 )?,
+                cef_version_info: load_symbol(&load, "cef_version_info")?,
                 cef_api_hash: load_symbol::<cef_api_hash_fn>(&load, "cef_api_hash")?,
                 cef_api_version: load_symbol::<cef_api_version_fn>(&load, "cef_api_version")?,
                 cef_execute_process: load_symbol::<cef_execute_process_fn>(

@@ -2,12 +2,12 @@
 set -euo pipefail
 
 repo_root=${0:A:h:h}
-cef_dist=${1:-$repo_root/target/cef-sdk-145}
-pinned_version="145.0.26+g6ed7554+chromium-145.0.7632.110"
+cef_dist=${1:-$repo_root/target/cef-sdk-158}
+pinned_version="158.0.7+g8900448+chromium-158.0.8127.108"
 cef_readme="$cef_dist/README.txt"
 request_context_header="$cef_dist/include/capi/cef_request_context_capi.h"
 host_source="$repo_root/crates/switchboard-app/src/host.rs"
-ui_source="$repo_root/crates/switchboard-app/src/ui_shell.html"
+ui_source="$repo_root/crates/switchboard-app/src/ui_actions.js"
 
 for required_path in "$cef_readme" "$request_context_header" "$host_source" "$ui_source"; do
   if [[ ! -f "$required_path" ]]; then
@@ -31,7 +31,7 @@ if ! /usr/bin/grep -Fq 'window_info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;' "$
   exit 2
 fi
 
-if ! /usr/bin/grep -Fq 'Unavailable in this alpha' "$ui_source"; then
+if ! /usr/bin/grep -Fq 'Password managers and extensions are unavailable in this alpha.' "$ui_source"; then
   print -u2 "password-extension preflight: fail-closed password-extension UI notice is missing"
   exit 2
 fi

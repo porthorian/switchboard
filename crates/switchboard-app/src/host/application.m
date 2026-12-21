@@ -1,7 +1,7 @@
 #import <AppKit/AppKit.h>
 #include <stdbool.h>
 
-// The two event methods and protocol hierarchy from CEF 145's
+// The two event methods and protocol hierarchy from CEF 158's
 // include/cef_application_mac.h. The framework is loaded at runtime.
 @protocol CrAppProtocol
 - (BOOL)isHandlingSendEvent;

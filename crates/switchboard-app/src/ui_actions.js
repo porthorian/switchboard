@@ -273,6 +273,7 @@ function openSettings() {
   const budget = field(form, 'Background pages kept in memory', String(model.settings.warm_pool_budget ?? 8), 1,
     Array.from({length: 9}, (_, i) => [String(i), i === 8 ? '8 (default)' : String(i)]));
   form.append(el('div', 'details', 'Visible pages are excluded. Pages in other profiles are always unloaded.'));
+  form.append(el('div', 'details', 'Password managers and extensions are unavailable in this alpha.'));
   submitDialog(form, 'Save', () => {
     const bindings = new Set();
     const changes = {};

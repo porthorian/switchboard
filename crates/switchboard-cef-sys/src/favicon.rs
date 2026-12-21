@@ -1,4 +1,4 @@
-//! CEF 145 / API 14500 image structs, pinned to the bundled C API headers.
+//! CEF 158 / API 15800 image structs, pinned to the bundled C API headers.
 //! The request prefix is used only to read URLs/methods; CEF owns the allocation.
 use crate::raw::{cef_base_ref_counted_t, cef_request_t, cef_string_t, cef_string_userfree_t};
 use std::ffi::{c_int, c_void};
@@ -6,7 +6,8 @@ use std::ffi::{c_int, c_void};
 #[repr(C)]
 pub struct cef_download_image_callback_t {
     pub base: cef_base_ref_counted_t,
-    pub on_download_image_finished: Option<unsafe extern "C" fn(*mut Self, *const cef_string_t, c_int, *mut cef_image_t)>,
+    pub on_download_image_finished:
+        Option<unsafe extern "C" fn(*mut Self, *const cef_string_t, c_int, *mut cef_image_t)>,
 }
 #[repr(C)]
 pub struct cef_binary_value_t {
@@ -25,17 +26,45 @@ pub struct cef_image_t {
     pub base: cef_base_ref_counted_t,
     pub is_empty: Option<unsafe extern "C" fn(*mut Self) -> c_int>,
     pub is_same: Option<unsafe extern "C" fn(*mut Self, *mut Self) -> c_int>,
-    pub add_bitmap: Option<unsafe extern "C" fn(*mut Self, f32, c_int, c_int, u32, u32, *const c_void, usize) -> c_int>,
+    pub add_bitmap: Option<
+        unsafe extern "C" fn(*mut Self, f32, c_int, c_int, u32, u32, *const c_void, usize) -> c_int,
+    >,
     pub add_png: Option<unsafe extern "C" fn(*mut Self, f32, *const c_void, usize) -> c_int>,
     pub add_jpeg: Option<unsafe extern "C" fn(*mut Self, f32, *const c_void, usize) -> c_int>,
     pub get_width: Option<unsafe extern "C" fn(*mut Self) -> usize>,
     pub get_height: Option<unsafe extern "C" fn(*mut Self) -> usize>,
     pub has_representation: Option<unsafe extern "C" fn(*mut Self, f32) -> c_int>,
     pub remove_representation: Option<unsafe extern "C" fn(*mut Self, f32) -> c_int>,
-    pub get_representation_info: Option<unsafe extern "C" fn(*mut Self, f32, *mut f32, *mut c_int, *mut c_int) -> c_int>,
-    pub get_as_bitmap: Option<unsafe extern "C" fn(*mut Self, f32, u32, u32, *mut c_int, *mut c_int) -> *mut cef_binary_value_t>,
-    pub get_as_png: Option<unsafe extern "C" fn(*mut Self, f32, c_int, *mut c_int, *mut c_int) -> *mut cef_binary_value_t>,
-    pub get_as_jpeg: Option<unsafe extern "C" fn(*mut Self, f32, c_int, *mut c_int, *mut c_int) -> *mut cef_binary_value_t>,
+    pub get_representation_info:
+        Option<unsafe extern "C" fn(*mut Self, f32, *mut f32, *mut c_int, *mut c_int) -> c_int>,
+    pub get_as_bitmap: Option<
+        unsafe extern "C" fn(
+            *mut Self,
+            f32,
+            u32,
+            u32,
+            *mut c_int,
+            *mut c_int,
+        ) -> *mut cef_binary_value_t,
+    >,
+    pub get_as_png: Option<
+        unsafe extern "C" fn(
+            *mut Self,
+            f32,
+            c_int,
+            *mut c_int,
+            *mut c_int,
+        ) -> *mut cef_binary_value_t,
+    >,
+    pub get_as_jpeg: Option<
+        unsafe extern "C" fn(
+            *mut Self,
+            f32,
+            c_int,
+            *mut c_int,
+            *mut c_int,
+        ) -> *mut cef_binary_value_t,
+    >,
 }
 #[repr(C)]
 pub struct CefRequestPrefix {
@@ -59,6 +88,9 @@ mod tests {
         assert_eq!(offset_of!(cef_binary_value_t, get_size), 88);
         assert_eq!(offset_of!(CefRequestPrefix, get_url), 48);
         assert_eq!(offset_of!(CefRequestPrefix, get_method), 64);
-        assert_eq!(offset_of!(crate::raw::cef_browser_host_t, download_image), 184);
+        assert_eq!(
+            offset_of!(crate::raw::cef_browser_host_t, download_image),
+            184
+        );
     }
 }

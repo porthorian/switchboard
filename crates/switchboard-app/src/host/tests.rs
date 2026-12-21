@@ -224,7 +224,7 @@ fn browser_callback_attribution_rejects_stale_generations_and_refreshes_wrappers
 
 #[cfg(target_os = "macos")]
 #[test]
-fn content_load_handler_installs_all_cef_145_callbacks() {
+fn content_load_handler_installs_all_cef_158_callbacks() {
     let pointer = allocate_content_load_handler(TabId(7), 11);
     assert!(!pointer.is_null());
     unsafe {

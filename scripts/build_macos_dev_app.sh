@@ -3,7 +3,7 @@ set -euo pipefail
 
 repo_root=${0:A:h:h}
 cef_dist=${SWITCHBOARD_CEF_DIST:-}
-media_sdk="$repo_root/target/cef-media-sdk-145"
+media_sdk="$repo_root/target/cef-media-sdk-158"
 build_smoke=${SWITCHBOARD_BUILD_SMOKE:-0}
 build_extension_qa=${SWITCHBOARD_BUILD_EXTENSION_QA:-0}
 rust_dir=debug
@@ -43,7 +43,7 @@ if [[ -n "$cef_dist" ]]; then
 else
   cef_framework="$repo_root/target/dev-bundle/Switchboard Dev.app/Contents/Frameworks/Chromium Embedded Framework.framework"
   if [[ ! -x "$cef_framework/Chromium Embedded Framework" ]]; then
-    print -u2 "Build the media SDK or set SWITCHBOARD_CEF_DIST to the pinned CEF 145 distribution"
+    print -u2 "Build the media SDK or set SWITCHBOARD_CEF_DIST to the pinned CEF 158 distribution"
     exit 2
   fi
   print -r -- "Reusing the CEF framework from the existing dev bundle"
@@ -51,6 +51,15 @@ fi
 
 if [[ ! -x "$cef_framework/Chromium Embedded Framework" ]]; then
   print -u2 "CEF framework is incomplete: $cef_framework"
+  exit 2
+fi
+
+# A pre-upgrade Dev bundle or explicit SDK can still contain an older engine.
+# Reject it before replacing any signed app, even if the executable exists.
+framework_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+  "$cef_framework/Resources/Info.plist")
+if [[ "$framework_version" != "158.0.7.0" ]]; then
+  print -u2 "Expected CEF 158.0.7, found $framework_version. Build the media SDK or set SWITCHBOARD_CEF_DIST."
   exit 2
 fi
 

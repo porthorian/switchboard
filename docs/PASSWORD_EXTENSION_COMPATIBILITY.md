@@ -4,11 +4,11 @@
 
 Status: **deferred; no password or extension controls ship in this alpha**.
 
-Switchboard uses custom Alloy-style content windows. CEF 145 documents Chrome style as the surface with full Chrome browser functionality, while the pinned CEF 145 `CefRequestContext` API exposes no custom Alloy extension loader. This gate therefore begins with an early capability check and fails closed if installation requires Chrome-style windows, exposes Chrome toolbar UI, or weakens profile or bridge isolation.
+Switchboard uses custom Alloy-style content windows. CEF 158 documents Chrome style as the surface with full Chrome browser functionality, while the pinned CEF 158 `CefRequestContext` API exposes no custom Alloy extension loader. This gate therefore begins with an early capability check and fails closed if installation requires Chrome-style windows, exposes Chrome toolbar UI, or weakens profile or bridge isolation.
 
 The gate does not permit a partial provider rollout, a duplicate Chrome toolbar, a custom password vault, or a provider-specific exception. Development and provider QA use the real macOS Keychain. Mock Keychain and password-store overrides remain limited to `Switchboard Smoke.app`; Dev and Extension QA reject both substitutions.
 
-References: [CEF 145 runtime styles](https://cef-builds.spotifycdn.com/docs/145.0/cef__types__runtime_8h.html), [CEF 145 request contexts](https://cef-builds.spotifycdn.com/docs/145.0/classCefRequestContext.html), and the CEF maintainer guidance linked in the roadmap.
+See the pinned [CEF runtime styles](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/internal/cef_types_runtime.h), [request context interface](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/cef_request_context.h) and the maintainer guidance linked in the roadmap.
 
 ## Automated preflight
 
@@ -17,14 +17,14 @@ Build the dedicated, ad-hoc-signed QA bundle and inspect the exact pinned CEF su
 ```bash
 SWITCHBOARD_BUILD_EXTENSION_QA=1 ./scripts/build_macos_dev_app.sh
 codesign --verify --deep --strict "target/dev-bundle/Switchboard Extension QA.app"
-./scripts/check_password_extension_surface.sh target/cef-sdk-145
+./scripts/check_password_extension_surface.sh target/cef-sdk-158
 ```
 
 Expected preflight evidence for the pinned build:
 
-- CEF `145.0.26+g6ed7554+chromium-145.0.7632.110`, API `14500`;
+- CEF `158.0.7+g8900448+chromium-158.0.8127.108`, API `15800`;
 - Switchboard content browsers explicitly use `CEF_RUNTIME_STYLE_ALLOY`;
-- the CEF 145 request-context C API has no `load_extension`, `has_extension`, `get_extensions`, or `did_load_extension` entry point; and
+- the CEF 158 request-context C API has no `load_extension`, `has_extension`, `get_extensions`, or `did_load_extension` entry point; and
 - product password/extension controls remain disabled.
 
 This is a capability warning, not a substitute for the native Web Store attempt. If the pinned CEF surface changes, stop and repeat the security and ABI review before testing providers.

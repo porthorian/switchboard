@@ -425,7 +425,7 @@ pub struct cef_request_handler_t {
             c_int,
         ) -> c_int,
     >,
-    /// Remaining optional callbacks in CEF 145's cef_request_handler_capi.h.
+    /// Remaining optional callbacks in CEF 158's cef_request_handler_capi.h.
     pub unused: [Option<unsafe extern "C" fn()>; 10],
 }
 
@@ -534,7 +534,7 @@ pub struct cef_browser_host_t {
             observer: *mut cef_dev_tools_message_observer_t,
         ) -> *mut cef_registration_t,
     >,
-    /// Unused slots from get_navigation_entries through set_auto_resize_enabled (API 14500).
+    /// Unused slots from get_navigation_entries through set_auto_resize_enabled (API 15800).
     pub navigation_through_auto_resize: [Option<unsafe extern "C" fn()>; 31],
     pub set_audio_muted: Option<unsafe extern "C" fn(*mut cef_browser_host_t, c_int)>,
 }
@@ -636,6 +636,11 @@ pub struct cef_window_info_t {
 }
 
 #[repr(C)]
+pub struct cef_input_handler_t {
+    pub _private: [u8; 0],
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct cef_client_t {
     pub base: cef_base_ref_counted_t,
@@ -684,6 +689,8 @@ pub struct cef_client_t {
             message: *mut cef_process_message_t,
         ) -> c_int,
     >,
+    pub get_input_handler:
+        Option<unsafe extern "C" fn(self_: *mut cef_client_t) -> *mut cef_input_handler_t>,
 }
 
 #[repr(C)]
@@ -967,6 +974,9 @@ pub struct cef_settings_t {
     pub chrome_policy_id: cef_string_t,
     pub chrome_app_icon_id: c_int,
     pub disable_signal_handlers: c_int,
+    pub use_views_default_popup: c_int,
+    pub keychain_service_name: cef_string_t,
+    pub keychain_account_name: cef_string_t,
 }
 
 #[repr(C)]
@@ -1061,6 +1071,7 @@ pub type cef_execute_process_fn = unsafe extern "C" fn(
     windows_sandbox_info: *mut c_void,
 ) -> c_int;
 
+pub type cef_version_info_fn = unsafe extern "C" fn(entry: c_int) -> c_int;
 pub type cef_api_hash_fn = unsafe extern "C" fn(version: c_int, entry: c_int) -> *const c_char;
 pub type cef_api_version_fn = unsafe extern "C" fn() -> c_int;
 

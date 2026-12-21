@@ -2,7 +2,7 @@
 
 ## Product boundary
 
-Switchboard is a macOS-first browser with an original interface and SigmaOS-inspired productivity workflows. Chromium Embedded Framework 145 is the rendering engine. Rust owns state, lifecycle, persistence, policy, and native view orchestration. The local `app://ui` document renders derived state and emits intents.
+Switchboard is a macOS-first browser with an original interface and SigmaOS-inspired productivity workflows. Chromium Embedded Framework 158 is the rendering engine. Rust owns state, lifecycle, persistence, policy, and native view orchestration. The local `app://ui` document renders derived state and emits intents.
 
 The alpha excludes public distribution, signing/notarization, cloud sync, collaboration, AI, updater infrastructure, and non-macOS platforms. Password and general-purpose extension support remain disabled until the all-provider compatibility gate in `PASSWORD_EXTENSION_COMPATIBILITY.md` passes.
 
@@ -35,7 +35,7 @@ Every helper initializes `libcef_sandbox.dylib` before loading the CEF framework
 
 In the browser process, the native `SwitchboardApplication` subclass implements CEF's macOS event protocol before `cef_initialize` chooses a message pump. It tracks nested AppKit events so Chromium can defer unsafe closes. Window close and Quit both ask Rust to close the browsers. Rust waits for the last `OnBeforeClose` callback, releases the profile and UI contexts, and shuts CEF down.
 
-Host-facing C ABI definitions are pinned to CEF `145.0.26` / API `14500`. Normal builds consume a checked-in, version-verified bindgen snapshot for high-risk callback and settings structures; regenerating that snapshot is an explicit developer action and is rejected for another CEF version.
+The Rust host targets CEF `158.0.7` with Chromium `158.0.8127.108` and API `15800`. At startup it checks the framework version and macOS API hash before handing CEF any versioned structures. The bindings generator rejects mismatched SDKs. Normal builds use the checked-in callback and settings definitions. CEF’s Keychain service and account names stay empty to keep Chromium’s default Keychain item. Chromium’s [additional protection for non-default data directories](https://github.com/chromium/chromium/blob/5ff9b21a37fbc784561076fb23670ae4694bb605/chrome/common/chrome_features.cc#L61-L65) remains enabled. Website sessions from earlier releases may require a new sign-in.
 
 ## Context and scheme isolation
 

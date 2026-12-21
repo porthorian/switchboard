@@ -14,21 +14,31 @@ from pathlib import Path
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
-WORK = ROOT / "target/cef-media-145"
+WORK = ROOT / "target/cef-media-158"
 DEPOT = WORK / "depot_tools"
 SRC = WORK / "chromium/src"
 CEF = SRC / "cef"
 CONFIG = "Release_GN_arm64"
 OUT = SRC / "out" / CONFIG
-SDK = ROOT / "target/cef-media-sdk-145"
+SDK = ROOT / "target/cef-media-sdk-158"
 ACTIVE = SDK / "active.sha256"
 FRAMEWORK = "Chromium Embedded Framework.framework"
+FRAMEWORK_FILES = (
+    "Chromium Embedded Framework", "Libraries/libcef_sandbox.dylib",
+    "Libraries/libvk_swiftshader.dylib", "Libraries/libvulkan.dylib",
+    "Libraries/vk_swiftshader_icd.json", "Resources/webui_code_cache.arm64.pak",
+    "Resources/Info.plist", "Resources/icudtl.dat", "Resources/resources.pak",
+    "Resources/chrome_100_percent.pak", "Resources/chrome_200_percent.pak",
+    "Resources/v8_context_snapshot.arm64.bin",
+)
 
-CEF_VERSION = "145.0.26+g6ed7554+chromium-145.0.7632.110"
-CEF_COMMIT = "6ed7554bb3a1cf0b37b7efa4f6da427a0e1aa93a"
-CHROMIUM_COMMIT = "26962b44c2d9a1f7ef8e24dd9e3c9151ea8bd463"
+CEF_VERSION = "158.0.7+g8900448+chromium-158.0.8127.108"
+CEF_API_VERSION = 15800
+CEF_API_HASH_MAC = "ef54ab815fa59ca460eb89037ac5fbab8c2f6299"
+CEF_COMMIT = "89004482e7003e635a6178275ac8c294c1512103"
+CHROMIUM_COMMIT = "5ff9b21a37fbc784561076fb23670ae4694bb605"
 # src/third_party/depot_tools in this Chromium revision's DEPS.
-DEPOT_COMMIT = "fb0b652edba70f5c4ac867f3beca9e535f905b4c"
+DEPOT_COMMIT = "b86fc981b72ab966f8260f73b4eca600b3b12677"
 CEF_URL = "https://github.com/chromiumembedded/cef.git"
 CHROMIUM_URL = "https://chromium.googlesource.com/chromium/src.git"
 DEPOT_URL = "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
@@ -132,14 +142,14 @@ def prepare_profiles():
     profiles.mkdir(exist_ok=True)
     download_verified(
         "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/" + name,
-        profiles / name, "a9751136672a19b95e60e298fae4c76a345b6e0e6e108be1d5f3c2aa83da64c5",
+        profiles / name, "07e17a80d09d3f3096adfa29e4899303c1b68da1083a0554ff7fd7c7a7bfe799",
     )
     # The pinned v8/BUILD.gn shares the x64 builtins profile with arm64.
     builtins = SRC / "v8/tools/builtins-pgo/profiles"
     builtins.mkdir(exist_ok=True)
     download_verified(
-        "https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/14.5.201.9/x64.profile",
-        builtins / "x64.profile", "66ba268936b84be1abce0578b8e04e2b1e93b6f35cf7a52cdfb02d6408d111f6",
+        "https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/15.8.62.84/x64.profile",
+        builtins / "x64.profile", "a0fe248d7ae9726b9449858e383796f72a26748384c1576f99f72e9480812b49",
     )
 
 
@@ -156,7 +166,7 @@ def prepare_client_menu():
         return
     client = f"cef_binary_{CEF_VERSION}_macosarm64_client"
     archive = WORK / "cefclient.tar.bz2"
-    expected = "90f3c8b589ee731ca85e963128138e51634d438ef94af0868401f14fbd1f61e5"
+    expected = "b3bbd39bfc0caad3ebf71bb9445f5d0ce7462642512fb5d15928e752a6d95cb8"
     url = "https://cef-builds.spotifycdn.com/" + quote(client) + ".tar.bz2"
     download_verified(url, archive, expected)
     prefix = client + "/Release/cefclient.app/Contents/Resources/English.lproj/MainMenu.nib/"
@@ -202,7 +212,7 @@ def build():
     receipt = OUT / "switchboard-built.sha256"
     receipt.unlink(missing_ok=True)
     run(CEF, "python3", "tools/gclient_hook.py")
-    check_args(OUT / "args.gn", optimized=True)
+    check_args(OUT / "args.gn")
     run(SRC, "autoninja", "-C", "out/" + CONFIG, "cefclient")
     check_playback_build(OUT)
     receipt.write_text(build_receipt(OUT))
@@ -210,7 +220,7 @@ def build():
     print(OUT / "cefclient.app")
 
 
-def check_args(path, *, optimized=False):
+def check_args(path):
     # gclient_hook.py generates one literal assignment per line.
     pairs = re.findall(r"(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.*)$", path.read_text())
     args = dict(pairs)
@@ -219,12 +229,9 @@ def check_args(path, *, optimized=False):
     expected = {
         "target_cpu": '"arm64"', "is_debug": "false", "is_component_build": "false",
         "proprietary_codecs": "true", "ffmpeg_branding": '"Chrome"',
+        "is_official_build": "true", "disable_fieldtrial_testing_config": "true",
+        "enable_dsyms": "false", "symbol_level": "0",
     }
-    # Existing diagnostic SDKs remain usable. New builds and packages must
-    # use CEF's optimized release settings.
-    if optimized:
-        expected.update(is_official_build="true", disable_fieldtrial_testing_config="true",
-                        enable_dsyms="false", symbol_level="0")
     for key, value in expected.items():
         if args.get(key) != value:
             raise ValueError(f"Missing {key}={value} in {path}")
@@ -232,7 +239,7 @@ def check_args(path, *, optimized=False):
 
 def check_playback_build(out):
     # args.gn records the request. Check what the pinned build actually produced.
-    check_args(out / "args.gn", optimized=True)
+    check_args(out / "args.gn")
     flags = (out / "gen/media/media_buildflags.h").read_text().splitlines()
     for name in ("USE_PROPRIETARY_CODECS", "ENABLE_FFMPEG_VIDEO_DECODERS",
                  "ENABLE_HLS_DEMUXER", "ENABLE_MSE_MPEG2TS_STREAM_PARSER"):
@@ -251,17 +258,13 @@ def check_dist(dist):
         raise ValueError("Distribution does not match Switchboard's pinned CEF and Chromium")
     headers = dist / "include"
     version = (headers / "cef_version.h").read_text()
+    mac_hash = f'#elif defined(OS_MAC)\n#define CEF_API_HASH_{CEF_API_VERSION} "{CEF_API_HASH_MAC}"'
     if (f'#define CEF_VERSION "{CEF_VERSION}"' not in version
             or f'#define CEF_COMMIT_HASH "{CEF_COMMIT}"' not in version
-            or '#define CEF_API_HASH_14500 "b2511b07e182653ba558bf1873cc45738ba598da"'
-            not in (headers / "cef_api_versions.h").read_text()):
-        raise ValueError("Expected the pinned macOS CEF 14500 headers")
+            or mac_hash not in (headers / "cef_api_versions.h").read_text()):
+        raise ValueError(f"Expected the pinned macOS CEF {CEF_API_VERSION} headers")
     framework = dist / "Release" / FRAMEWORK
-    for item in ("Chromium Embedded Framework", "Libraries/libcef_sandbox.dylib",
-                 "Libraries/libEGL.dylib", "Libraries/libGLESv2.dylib",
-                 "Resources/Info.plist", "Resources/icudtl.dat", "Resources/resources.pak",
-                 "Resources/chrome_100_percent.pak", "Resources/chrome_200_percent.pak",
-                 "Resources/v8_context_snapshot.arm64.bin"):
+    for item in FRAMEWORK_FILES:
         path = framework / item
         if not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing framework file {path}")

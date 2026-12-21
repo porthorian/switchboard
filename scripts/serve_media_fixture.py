@@ -8,7 +8,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 ADDRESS = ("127.0.0.1", 18765)
 HOST = "%s:%d" % ADDRESS
-MEDIA = ROOT / "target/cef-media-145/chromium/src/media/test/data"
+MEDIA = ROOT / "target/cef-media-158/chromium/src/media/test/data"
 
 
 class MediaHandler(BaseHTTPRequestHandler):

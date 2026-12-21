@@ -1,6 +1,11 @@
 """Offline regression checks for the media SDK selection used at bundle time."""
 
 import hashlib
+import os
+import plistlib
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,9 +15,6 @@ import build_media_cef as media
 
 
 class MediaSdkTests(unittest.TestCase):
-    RELEASE_FLAGS = ('is_official_build=true\ndisable_fieldtrial_testing_config=true\n'
-                     'enable_dsyms=false\nsymbol_level=0\n')
-
     def setUp(self):
         target = media.ROOT / "target"
         target.mkdir(exist_ok=True)
@@ -27,6 +29,8 @@ class MediaSdkTests(unittest.TestCase):
         (self.dist / "args.gn").write_text(
             'target_cpu="arm64"\nis_debug=false\nis_component_build=false\n'
             'proprietary_codecs=true\nffmpeg_branding="Chrome"\n'
+            'is_official_build=true\ndisable_fieldtrial_testing_config=true\n'
+            'enable_dsyms=false\nsymbol_level=0\n'
         )
 
     def select(self):
@@ -37,7 +41,31 @@ class MediaSdkTests(unittest.TestCase):
     def test_pins_match_switchboard(self):
         bindings = (media.ROOT / "crates/switchboard-cef-sys/src/generated.rs").read_text()
         self.assertIn(f'CEF_VERSION: &str = "{media.CEF_VERSION}"', bindings)
-        self.assertIn("CEF_API_VERSION: i32 = 14500;", bindings)
+        self.assertIn(f"CEF_API_VERSION: i32 = {media.CEF_API_VERSION};", bindings)
+        self.assertIn(f'CEF_API_HASH_MAC: &str = "{media.CEF_API_HASH_MAC}"', bindings)
+        generator = (media.ROOT / "scripts/generate_cef_bindings.sh").read_text()
+        self.assertIn(f'PINNED_CEF_VERSION="{media.CEF_VERSION}"', generator)
+        self.assertIn(f'PINNED_CEF_API_VERSION="{media.CEF_API_VERSION}"', generator)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS bundle preflight")
+    def test_old_dev_bundle_is_rejected_before_replacement(self):
+        builder = self.dist / "scripts/build_macos_dev_app.sh"
+        builder.parent.mkdir()
+        shutil.copy2(media.ROOT / "scripts" / builder.name, builder)
+        contents = self.dist / "target/dev-bundle/Switchboard Dev.app/Contents"
+        framework = contents / "Frameworks" / media.FRAMEWORK
+        (framework / "Resources").mkdir(parents=True)
+        plist = {"CFBundleShortVersionString": "145.0.26.0"}
+        (framework / "Resources/Info.plist").write_bytes(plistlib.dumps(plist))
+        binary = framework / "Chromium Embedded Framework"
+        binary.write_bytes(b"previous build")
+        binary.chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SWITCHBOARD_")}
+        result = subprocess.run([builder], env=env, text=True, capture_output=True)
+        self.assertEqual(result.returncode, 2)
+        version = media.CEF_VERSION.split("+")[0]
+        self.assertIn(f"Expected CEF {version}, found 145.0.26.0", result.stderr)
+        self.assertEqual(binary.read_bytes(), b"previous build")
 
     def test_reuse_only_verified_downloads(self):
         profile = self.dist / "mac-arm.profdata"
@@ -83,19 +111,7 @@ class MediaSdkTests(unittest.TestCase):
                 path.write_text(invalid)
                 media.check_args(path)
 
-    def test_new_builds_must_use_release_optimizations(self):
-        path = self.dist / "args.gn"
-        valid = path.read_text() + self.RELEASE_FLAGS
-        path.write_text(valid)
-        media.check_args(path, optimized=True)
-        for line in self.RELEASE_FLAGS.splitlines():
-            with self.subTest(removed=line), self.assertRaises(ValueError):
-                path.write_text(valid.replace(line, ""))
-                media.check_args(path, optimized=True)
-
     def test_requested_flags_are_insufficient_without_decoder_outputs(self):
-        path = self.dist / "args.gn"
-        path.write_text(path.read_text() + self.RELEASE_FLAGS)
         header = self.dist / "gen/media/media_buildflags.h"
         header.parent.mkdir(parents=True)
         flags = ["USE_PROPRIETARY_CODECS", "ENABLE_FFMPEG_VIDEO_DECODERS",
@@ -186,6 +202,38 @@ class MediaSdkTests(unittest.TestCase):
         self.select()
         with self.assertRaisesRegex(ValueError, "pinned CEF and Chromium"):
             media.verified_sdk()
+
+    def test_mac_api_hash_and_framework_resources_are_required(self):
+        (self.dist / "README.txt").write_text(
+            f"{media.CEF_VERSION}\n@{media.CEF_COMMIT}\n@{media.CHROMIUM_COMMIT}"
+        )
+        headers = self.dist / "include"
+        headers.mkdir()
+        (headers / "cef_version.h").write_text(
+            f'#define CEF_VERSION "{media.CEF_VERSION}"\n#define CEF_COMMIT_HASH "{media.CEF_COMMIT}"'
+        )
+        versions = headers / "cef_api_versions.h"
+        definition = f'#define CEF_API_HASH_{media.CEF_API_VERSION} "{media.CEF_API_HASH_MAC}"'
+        versions.write_text("#elif defined(OS_LINUX)\n" + definition)
+        with self.assertRaisesRegex(ValueError, "macOS CEF"):
+            media.check_dist(self.dist)
+        versions.write_text("#elif defined(OS_MAC)\n" + definition)
+        framework = self.dist / "Release" / media.FRAMEWORK
+        for name in media.FRAMEWORK_FILES:
+            path = framework / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"fixture")
+        with patch.object(media, "output", return_value="arm64"):
+            media.check_dist(self.dist)
+        with patch.object(media, "output", return_value="x86_64"):
+            with self.assertRaisesRegex(ValueError, "arm64"):
+                media.check_dist(self.dist)
+        for name in ("Libraries/libcef_sandbox.dylib", "Resources/webui_code_cache.arm64.pak"):
+            with self.subTest(missing=name):
+                (framework / name).write_bytes(b"")
+                with self.assertRaisesRegex(ValueError, name):
+                    media.check_dist(self.dist)
+                (framework / name).write_bytes(b"fixture")
 
 
 if __name__ == "__main__":

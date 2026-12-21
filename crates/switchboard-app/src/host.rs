@@ -1429,7 +1429,9 @@ use std::path::{Path, PathBuf};
 use std::slice;
 
 #[cfg(target_os = "macos")]
-use switchboard_cef_sys::generated::{CEF_API_VERSION, CEF_VERSION};
+use switchboard_cef_sys::generated::{
+    CEF_API_HASH_MAC, CEF_API_VERSION, CEF_VERSION, CEF_VERSION_INFO,
+};
 #[cfg(target_os = "macos")]
 use switchboard_cef_sys::loader::{CefLibrary, CefSandboxContext};
 #[cfg(target_os = "macos")]
@@ -1509,8 +1511,6 @@ const ENV_CEF_PASSWORD_STORE: &str = "SWITCHBOARD_CEF_PASSWORD_STORE";
 const ENV_CEF_AUTOPLAY_POLICY: &str = "SWITCHBOARD_CEF_AUTOPLAY_POLICY";
 #[cfg(target_os = "macos")]
 const DEFAULT_CEF_AUTOPLAY_POLICY: &str = "no-user-gesture-required";
-#[cfg(target_os = "macos")]
-const DEFAULT_CEF_API_VERSION: i32 = CEF_API_VERSION;
 #[cfg(target_os = "macos")]
 const STYLE_TITLED: u64 = 1 << 0;
 #[cfg(target_os = "macos")]
@@ -2547,6 +2547,13 @@ impl CefConfig {
     }
 
     fn validate_for_sandboxed_bundle(&self) -> Result<(), HostError> {
+        if let Some(requested) = std::env::var_os(ENV_CEF_API_VERSION) {
+            if requested.to_str().and_then(|s| s.trim().parse().ok()) != Some(CEF_API_VERSION) {
+                return Err(HostError::Native(format!(
+                    "This build requires CEF API {CEF_API_VERSION}. Unset {ENV_CEF_API_VERSION}."
+                )));
+            }
+        }
         let executable = std::env::current_exe().map_err(|error| {
             HostError::Native(format!("failed to resolve current executable: {error}"))
         })?;
@@ -3316,6 +3323,7 @@ fn allocate_ui_cef_client() -> *mut cef_client_t {
             get_render_handler: None,
             get_request_handler: Some(navigation_guard::<true>),
             on_process_message_received: None,
+            get_input_handler: None,
         },
         display_handler: CefRef(display_handler),
         life_span_handler: CefRef(life_span_handler),
@@ -4005,6 +4013,7 @@ fn allocate_content_cef_client(
             get_render_handler: None,
             get_request_handler: Some(navigation_guard::<false>),
             on_process_message_received: None,
+            get_input_handler: None,
         },
         profile_id,
         tab_id,
@@ -4092,25 +4101,31 @@ impl CefRuntime {
                     }
                 ))
             })?;
-            install_cef_quit_message_loop_hook(library.api.cef_quit_message_loop);
-            let _ = FAVICON_CEF_API.set(library.api);
-            let app = allocate_cef_app();
-            let requested_api_version =
-                env_i32(ENV_CEF_API_VERSION).unwrap_or(DEFAULT_CEF_API_VERSION);
-            let api_hash = (library.api.cef_api_hash)(requested_api_version, 0);
-            if api_hash.is_null() {
-                let active_version = (library.api.cef_api_version)();
+            // Check the loaded library before publishing any function pointers
+            // or passing it structures whose layout depends on the API version.
+            let version = std::array::from_fn(|i| (library.api.cef_version_info)(i as i32));
+            if version != CEF_VERSION_INFO {
                 return Err(HostError::Native(format!(
-                    "CEF bootstrap failed at: configure api version\nreason: cef_api_hash returned null for version {requested_api_version}\n  active_cef_api_version: {active_version}\nconfiguration:\n{config_summary}\nset {ENV_CEF_API_VERSION} to a supported explicit version (for this CEF build, typically {DEFAULT_CEF_API_VERSION})"
+                    "Expected CEF {CEF_VERSION}, found version components {version:?}. Rebuild the app bundle."
+                )));
+            }
+            let api_hash = (library.api.cef_api_hash)(CEF_API_VERSION, 0);
+            if api_hash.is_null()
+                || (library.api.cef_api_version)() != CEF_API_VERSION
+                || CStr::from_ptr(api_hash).to_bytes() != CEF_API_HASH_MAC.as_bytes()
+            {
+                return Err(HostError::Native(format!(
+                    "CEF does not match the macOS bindings for API {CEF_API_VERSION}. Rebuild the app bundle."
                 )));
             }
             if verbose_errors {
-                let hash_string = CStr::from_ptr(api_hash).to_string_lossy();
-                let active_version = (library.api.cef_api_version)();
                 eprintln!(
-                    "switchboard-app: configured CEF API version={active_version} requested={requested_api_version} platform_hash={hash_string}"
+                    "switchboard-app: configured CEF {CEF_VERSION} API {CEF_API_VERSION} platform_hash={CEF_API_HASH_MAC}"
                 );
             }
+            install_cef_quit_message_loop_hook(library.api.cef_quit_message_loop);
+            let _ = FAVICON_CEF_API.set(library.api);
+            let app = allocate_cef_app();
             if bundle_flavor == AppBundleFlavor::ExtensionQa && !is_subprocess {
                 eprintln!(
                     "switchboard-app: password-extension QA gate cef_version={CEF_VERSION} api={CEF_API_VERSION} content_runtime_style=alloy keychain=real product_controls=disabled"
@@ -4574,18 +4589,6 @@ fn env_flag(key: &str) -> bool {
     std::env::var(key)
         .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
-}
-
-#[cfg(target_os = "macos")]
-fn env_i32(key: &str) -> Option<i32> {
-    std::env::var(key).ok().and_then(|value| {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            trimmed.parse::<i32>().ok()
-        }
-    })
 }
 
 #[cfg(target_os = "macos")]

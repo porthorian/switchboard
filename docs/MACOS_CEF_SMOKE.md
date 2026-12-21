@@ -1,6 +1,6 @@
 # macOS CEF smoke gate
 
-The deterministic Rust suite is necessary but not sufficient. Run this gate against the generated, ad-hoc-signed `.app` with the pinned CEF 145 distribution.
+The deterministic Rust suite is necessary but not sufficient. Run this gate against the generated, ad-hoc-signed `.app` with the pinned CEF 158 distribution.
 
 For H.264/AAC, follow the [media playback checks](MEDIA_PLAYBACK.md). They use the same loopback port and isolated state as this guide. Stop the regular fixture server before starting the media server.
 
@@ -8,6 +8,7 @@ For H.264/AAC, follow the [media playback checks](MEDIA_PLAYBACK.md). They use t
 
 ```bash
 # Set SWITCHBOARD_CEF_DIST only to override the selected media SDK or Dev bundle.
+# Leave SWITCHBOARD_CEF_API_VERSION unset for the pinned API.
 SWITCHBOARD_BUILD_SMOKE=1 ./scripts/build_macos_dev_app.sh
 codesign --verify --deep --strict "target/dev-bundle/Switchboard Smoke.app"
 ```
@@ -74,10 +75,10 @@ The mock-keychain switch is rejected by `Switchboard Dev.app` and `Switchboard E
 - Title-first navigation reveals/selects the full URL on click or ⌘L. Loading/title patches preserve a draft; Enter navigates, Escape/blur cancels, and switching tabs cancels the previous draft.
 - The local fixture's purple favicon appears in the tab, address title, and search results. Restart the same isolated session and confirm discarded tabs retain cached icons without eagerly restoring their views.
 - Rapid navigation/reload and profile switches must reject stale icon callbacks. Missing icons retain fallbacks; content cannot load the local favicon route or invoke privileged APIs.
-- Compile the CEF layout checks against the pinned SDK. The checks cover callbacks for focus, keyboard handling, navigation, Find, mute and favicons.
+- Compile the CEF layout checks against the pinned SDK. The checks cover macOS settings, client callbacks, focus, keyboard handling, navigation, Find, mute and favicons. For a local media build, substitute the directory printed by `python3 scripts/build_media_cef.py check` for `target/cef-sdk-158`.
 
 ```bash
-clang -std=c11 -fsyntax-only -DCEF_API_VERSION=14500 -Itarget/cef-sdk-145 scripts/check_cef_favicon_abi.c
+clang -std=c11 -fsyntax-only -DCEF_API_VERSION=15800 -Itarget/cef-sdk-158 scripts/check_cef_favicon_abi.c
 cargo test --workspace --offline
 cargo test --workspace --offline --release
 ```
